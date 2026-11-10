@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 
-# (C) Copyright 2025, 2026 Young Woon Cho, Jaeweon Park, Jongun Won and Sangbum Kim,
-# Seoul National University. All Rights Reserved.
+# (C) Copyright 2020, 2021, 2022, 2023, 2024 IBM. All Rights Reserved.
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
+#
+# Modifications (C) Copyright 2025, 2026 Young Woon Cho, Jaeweon Park, Jongun Won
+# and Sangbum Kim, Seoul National University. Licensed under the MIT license.
 
 """Gradient accumulation for LR-TT analog tiles.
 
@@ -22,9 +24,9 @@ gradient-accumulation group:
   by gradient-accumulation step; entries of the same forward pass (a
   weight-shared layer applied at several depths) are concatenated within a
   group. Without forward injection, each group is passed to
-  controller.ab_weight_update() (bypassing the _update_handled guard of
-  LRTTSimulatorTile.update()) with projections from the A0/B0 snapshot taken
-  at the start of the step; the auto-scale EMA, the dynamic transfer period
+  controller.ab_weight_update() (instead of the update hook of tile_c, which
+  handles one call per forward pass) with projections from the A0/B0 snapshot
+  taken at the start of the step; the auto-scale EMA, the dynamic transfer period
   and the transfer counter advance once per optimizer step, and the transfer
   condition is checked once after all groups. With forward injection, the
   A and B updates of each group go through the forward-injection hooks, with
@@ -39,7 +41,6 @@ Usage:
     optimizer._grad_accum_steps = GRAD_ACCUM  # forward passes per optimizer step
 """
 
-import math as _math
 import torch as _torch
 from torch import cat as _cat
 from torch.nn.functional import pad as _F_pad
@@ -97,7 +98,7 @@ _orig_ab_update = LRTTController._ab_weight_update_lora
 
 
 def _ab_update_with_snapshot(self, x, d, lr, in_trans=False, out_trans=False):
-    """LoRA update that uses snapshot A0/B0 for projections when available."""
+    """Projected LR-TT update; the projections use the A0/B0 snapshot when it is set."""
     if not hasattr(self, '_snapshot_ab'):
         return _orig_ab_update(self, x, d, lr, in_trans, out_trans)
 
@@ -181,7 +182,7 @@ LRTTController._ab_weight_update_lora = _ab_update_with_snapshot
 
 # Patch 2: step() with per-group tile update
 @_no_grad()
-def _step_mem_opt(self, closure=None, **kwargs):
+def _step_grad_accum(self, closure=None, **kwargs):
     # Digital parameter update; skip AnalogOptimizerMixin in MRO
     # so the real optimizer (SGD, Adam, AdamW, etc.) step() is called.
     ret = super(AnalogOptimizerMixin, self).step(closure, **kwargs)
@@ -235,14 +236,14 @@ def _step_mem_opt(self, closure=None, **kwargs):
                     )
             else:
                 # Multiple entries: weight-sharing and/or grad_accum
-                # Detect LRTT sub-tiles via back-reference set in
+                # Detect LR-TT sub-tiles via back-reference set in
                 # LRTTSimulatorTile._hook_tile_updates()
                 controller = getattr(analog_tile, '_lrtt_controller', None)
                 is_lrtt = controller is not None
                 tile_name = getattr(analog_tile, '_lrtt_tile_name', None)
 
                 if is_lrtt and not controller.forward_inject_enabled:
-                    # LRTT NFI mode
+                    # LR-TT NFI mode
                     # In NFI mode, only tile_c's update triggers
                     # ab_weight_update; tile_a/tile_b hooks are no-ops.
                     if tile_name != 'tile_c':
@@ -251,7 +252,8 @@ def _step_mem_opt(self, closure=None, **kwargs):
                         continue
 
                     # tile_c: group the entries and call the controller directly
-                    # (bypassing the _update_handled guard of the tile)
+                    # (instead of the update hook of tile_c, which handles one
+                    # call per forward pass)
                     #
                     # n_micro = entries_per_fwd * grad_accum_steps
                     #   entries_per_fwd: uses of the layer per forward pass
@@ -259,8 +261,7 @@ def _step_mem_opt(self, closure=None, **kwargs):
                     #   grad_accum_steps: number of forward passes before step()
                     #
                     # Within each grad_accum group, concatenate weight-sharing
-                    # entries (same forward pass). Process groups separately
-                    # for memory savings.
+                    # entries (same forward pass); the groups are processed one after the other.
                     entries_per_fwd = n_micro // grad_accum_steps
 
                     # Snapshot A0, B0 for consistent projections
@@ -332,24 +333,32 @@ def _step_mem_opt(self, closure=None, **kwargs):
                         controller._lazy_init_ema(A0.device)
                         _ema_fn = controller._update_ema_exact
                         if controller.auto_scale_mode == "shared":
-                            controller.m_x = _ema_fn(controller.m_x, x_amax_seq, controller.auto_momentum)
-                            controller.m_d = _ema_fn(controller.m_d, d_amax_seq, controller.auto_momentum)
+                            controller.m_x = _ema_fn(controller.m_x, x_amax_seq,
+                                                     controller.auto_momentum)
+                            controller.m_d = _ema_fn(controller.m_d, d_amax_seq,
+                                                     controller.auto_momentum)
                             denom = controller.m_x * controller.m_d
                             fast_lr_t = x_amax_seq.new_tensor(controller.fast_lr)
                             lr_eff = _torch.where(denom > 0, fast_lr_t / denom, fast_lr_t).item()
                             controller.last_lr_eff_a = lr_eff
                             controller.last_lr_eff_b = lr_eff
                         elif controller.auto_scale_mode == "separate":
-                            controller.m_x = _ema_fn(controller.m_x, x_amax_seq, controller.auto_momentum)
-                            controller.m_d = _ema_fn(controller.m_d, d_amax_seq, controller.auto_momentum)
-                            controller.m_xb = _ema_fn(controller.m_xb, xb_amax_seq, controller.auto_momentum)
-                            controller.m_da = _ema_fn(controller.m_da, da_amax_seq, controller.auto_momentum)
+                            controller.m_x = _ema_fn(controller.m_x, x_amax_seq,
+                                                     controller.auto_momentum)
+                            controller.m_d = _ema_fn(controller.m_d, d_amax_seq,
+                                                     controller.auto_momentum)
+                            controller.m_xb = _ema_fn(controller.m_xb, xb_amax_seq,
+                                                      controller.auto_momentum)
+                            controller.m_da = _ema_fn(controller.m_da, da_amax_seq,
+                                                      controller.auto_momentum)
                             denom_a = controller.m_xb * controller.m_d
                             fa = x_amax_seq.new_tensor(controller.fast_lr * controller.gran_a)
-                            controller.last_lr_eff_a = _torch.where(denom_a > 0, fa / denom_a, fa).item()
+                            controller.last_lr_eff_a = _torch.where(
+                                denom_a > 0, fa / denom_a, fa).item()
                             denom_b = controller.m_x * controller.m_da
                             fb = x_amax_seq.new_tensor(controller.fast_lr * controller.gran_b)
-                            controller.last_lr_eff_b = _torch.where(denom_b > 0, fb / denom_b, fb).item()
+                            controller.last_lr_eff_b = _torch.where(
+                                denom_b > 0, fb / denom_b, fb).item()
 
                     # Signal snapshot path to skip per-call EMA update
                     controller._snapshot_lr_eff = True
@@ -373,8 +382,8 @@ def _step_mem_opt(self, closure=None, **kwargs):
                         if runtime.offload_gradient:
                             d_group = d_group.to(analog_tile.device)
 
-                        # Direct controller call; bypasses _update_handled
-                        # and should_transfer() inside LRTTSimulatorTile.update()
+                        # Direct controller call instead of the tile_c update hook
+                        # (one call per forward pass, transfer check)
                         controller.ab_weight_update(
                             x=x_group, d=d_group, lr=lr,
                             in_trans=False, out_trans=False,
@@ -393,10 +402,10 @@ def _step_mem_opt(self, closure=None, **kwargs):
                     # (entries_per_fwd uses of the layer per forward pass); count
                     # each forward pass once. _last_m_batch is set to this increment
                     # for the modulo boundary-crossing check in should_transfer().
-                    inflated = controller.transfer_counter - counter_before
-                    corrected_increment = inflated // entries_per_fwd
-                    controller.transfer_counter = counter_before + corrected_increment
-                    controller._last_m_batch = corrected_increment
+                    added_rows = controller.transfer_counter - counter_before
+                    step_increment = added_rows // entries_per_fwd
+                    controller.transfer_counter = counter_before + step_increment
+                    controller._last_m_batch = step_increment
 
                     # Check transfer once after all groups processed
                     if controller.should_transfer():
@@ -405,7 +414,7 @@ def _step_mem_opt(self, closure=None, **kwargs):
                     del controller._snapshot_ab
 
                 elif is_lrtt and controller.forward_inject_enabled:
-                    # LRTT FI mode
+                    # LR-TT FI mode
                     # FI hooks pair tile_a + tile_b updates: tile_a.update()
                     # caches data, tile_b.update() triggers both _orig_update.
                     # Must process tile_a and tile_b together per group.
@@ -418,9 +427,9 @@ def _step_mem_opt(self, closure=None, **kwargs):
                         controller._last_lr_sgd = lr  # sync for effective_alpha
                         m_batch = analog_ctx.analog_input[0].shape[0]
                         controller._update_dynamic_te(lr)
-                        corrected_increment = m_batch * grad_accum_steps
-                        controller._last_m_batch = corrected_increment
-                        controller.transfer_counter += corrected_increment
+                        step_increment = m_batch * grad_accum_steps
+                        controller._last_m_batch = step_increment
+                        controller.transfer_counter += step_increment
                         if controller.should_transfer():
                             controller.ab_weight_transfer()
                     elif tile_name == 'tile_a':
@@ -488,41 +497,54 @@ def _step_mem_opt(self, closure=None, **kwargs):
 
                             if controller.auto_scale_mode in ("shared", "separate"):
                                 # Per-sample amax sequences (FI hook expects:
-                                # x=fi_b_x=x_b, d=fi_a_d=d_a/alpha (rescaled), XB=fi_a_x=x_a, DA=fi_b_d=d_b/alpha)
+                                # x=fi_b_x=x_b, d=fi_a_d=d_a/alpha (rescaled), XB=fi_a_x=x_a,
+                                # DA=fi_b_d=d_b/alpha)
                                 x_b_amax_seqs.append(x_b.abs().amax(dim=-1).reshape(-1))
-                                # d_a and d_b come from analog_grad_output (includes alpha from forward).
+                                # d_a and d_b come from analog_grad_output (includes alpha from
+                                # forward).
                                 # FI hook divides by alpha before EMA; mirror that here.
-                                d_a_amax_seqs.append((d_a / _fi_alpha).abs().amax(dim=-1).reshape(-1))
+                                d_a_amax_seqs.append(
+                                    (d_a / _fi_alpha).abs().amax(dim=-1).reshape(-1))
                                 x_a_amax_seqs.append(x_a.abs().amax(dim=-1).reshape(-1))
-                                d_b_amax_seqs.append((d_b / _fi_alpha).abs().amax(dim=-1).reshape(-1))
+                                d_b_amax_seqs.append(
+                                    (d_b / _fi_alpha).abs().amax(dim=-1).reshape(-1))
 
                         # Compute EMA once externally with concatenated sequences
                         if controller.auto_scale_mode in ("shared", "separate"):
-                            x_seq  = _torch.cat(x_b_amax_seqs)   # x in EMA signature
-                            d_seq  = _torch.cat(d_a_amax_seqs)   # d
+                            x_seq = _torch.cat(x_b_amax_seqs)    # x in EMA signature
+                            d_seq = _torch.cat(d_a_amax_seqs)    # d
                             xb_seq = _torch.cat(x_a_amax_seqs)   # XB
                             da_seq = _torch.cat(d_b_amax_seqs)   # DA
                             controller._lazy_init_ema(x_seq.device)
                             _ema_fn = controller._update_ema_exact
                             if controller.auto_scale_mode == "shared":
-                                controller.m_x = _ema_fn(controller.m_x, x_seq, controller.auto_momentum)
-                                controller.m_d = _ema_fn(controller.m_d, d_seq, controller.auto_momentum)
+                                controller.m_x = _ema_fn(controller.m_x, x_seq,
+                                                         controller.auto_momentum)
+                                controller.m_d = _ema_fn(controller.m_d, d_seq,
+                                                         controller.auto_momentum)
                                 denom = controller.m_x * controller.m_d
                                 fast_lr_t = x_seq.new_tensor(controller.fast_lr)
-                                lr_eff = _torch.where(denom > 0, fast_lr_t / denom, fast_lr_t).item()
+                                lr_eff = _torch.where(
+                                    denom > 0, fast_lr_t / denom, fast_lr_t).item()
                                 controller.last_lr_eff_a = lr_eff
                                 controller.last_lr_eff_b = lr_eff
                             elif controller.auto_scale_mode == "separate":
-                                controller.m_x  = _ema_fn(controller.m_x,  x_seq,  controller.auto_momentum)
-                                controller.m_d  = _ema_fn(controller.m_d,  d_seq,  controller.auto_momentum)
-                                controller.m_xb = _ema_fn(controller.m_xb, xb_seq, controller.auto_momentum)
-                                controller.m_da = _ema_fn(controller.m_da, da_seq, controller.auto_momentum)
+                                controller.m_x = _ema_fn(controller.m_x, x_seq,
+                                                         controller.auto_momentum)
+                                controller.m_d = _ema_fn(controller.m_d, d_seq,
+                                                         controller.auto_momentum)
+                                controller.m_xb = _ema_fn(controller.m_xb, xb_seq,
+                                                          controller.auto_momentum)
+                                controller.m_da = _ema_fn(controller.m_da, da_seq,
+                                                          controller.auto_momentum)
                                 denom_a = controller.m_xb * controller.m_d
                                 fa = x_seq.new_tensor(controller.fast_lr * controller.gran_a)
-                                controller.last_lr_eff_a = _torch.where(denom_a > 0, fa / denom_a, fa).item()
+                                controller.last_lr_eff_a = _torch.where(
+                                    denom_a > 0, fa / denom_a, fa).item()
                                 denom_b = controller.m_x * controller.m_da
                                 fb = x_seq.new_tensor(controller.fast_lr * controller.gran_b)
-                                controller.last_lr_eff_b = _torch.where(denom_b > 0, fb / denom_b, fb).item()
+                                controller.last_lr_eff_b = _torch.where(
+                                    denom_b > 0, fb / denom_b, fb).item()
                             # Signal FI hook to use pre-computed lr_eff (skip per-chunk EMA)
                             controller._fi_skip_ema = True
 
@@ -537,7 +559,8 @@ def _step_mem_opt(self, closure=None, **kwargs):
                         if hasattr(controller, '_fi_skip_ema'):
                             del controller._fi_skip_ema
                         a_ctx.reset()
-                        del controller._fi_ga_a_tile, controller._fi_ga_a_ctx, controller._fi_ga_a_runtime
+                        del controller._fi_ga_a_tile, controller._fi_ga_a_ctx, \
+                            controller._fi_ga_a_runtime
 
                 else:
                     # Other tiles: one update per stored entry
@@ -568,4 +591,4 @@ def _step_mem_opt(self, closure=None, **kwargs):
     return ret
 
 
-AnalogOptimizerMixin.step = _step_mem_opt
+AnalogOptimizerMixin.step = _step_grad_accum

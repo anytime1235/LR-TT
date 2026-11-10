@@ -13,16 +13,16 @@ rate, no auxiliary forward contribution, A and B retained after transfer
 (reinit mode decay), constant-step ideal A/B and C devices with 10-bit
 multi-level updates, 8-bit DAC/ADC with output noise 0.04, and non-adapted
 encoder layers mapped as frozen analog tiles. README_optuna.md lists the
-search spaces and the parameter sets of the paper.
+parameter sets of the paper.
 
 Usage:
-    python optuna_bert_squad_lrtt.py --lora-target qkvo --n-trials 50   # QKVO study (rank 32)
+    python optuna_bert_squad_lrtt.py --lora-target qkvo --search-space qkvo-r32   # QKVO study (rank 32)
     python optuna_bert_squad_lrtt.py --lora-target ffn                   # FFN study
     python optuna_bert_squad_lrtt.py --lora-target all                   # all-layer study
     python optuna_bert_squad_lrtt.py --lora-target qkvo --rank-sweep     # rank sweep (r = 1..64)
     python optuna_bert_squad_lrtt.py --ab-device constantstep6t1cgamma --search-space wide
-                                                                         # study A (asymmetric A/B device)
-    python optuna_bert_squad_lrtt.py --ab-device 6t1c                    # study B (full 6T1C device model)
+                                                                         # study af1nz0 (6T1C asymmetry)
+    python optuna_bert_squad_lrtt.py --ab-device 6t1c                    # study af1nz1 (6T1C device model)
     python optuna_bert_squad_lrtt.py --lora-target qkvo --print-config   # resolved configuration, no training
     python optuna_bert_squad_lrtt.py --lora-target qkvo --visualize      # plots of an existing study
 
@@ -30,10 +30,10 @@ Trials are stored in an Optuna journal file, <results-dir>/optuna_<study>.log,
 whose study name is derived from the configuration; launching the same
 configuration again (also from several processes) extends the study. Fixed
 hyperparameters are recorded as single-value distributions. Every trial trains
-with early stopping and returns its best validation F1. A trial that runs out
-of GPU memory is enqueued again with a larger gradient-accumulation factor
-(the batch of 48 split into more micro-batches) and the process restarts
-itself.
+with early stopping and returns its best validation F1. --grad-accum-steps
+splits the batch of 48 into micro-batches (default 1), each with its own A/B
+update; the script raises the factor of a trial when needed, records it with
+the trial (grad_accum_steps) and continues the study in a new process.
 
 Options are listed by --help; flags that are on by default have a --no-...
 form (for example --no-encoder-analog). Settings without a flag are edited in
@@ -80,7 +80,7 @@ import evaluate
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'src'))
 from aihwkit.nn.conversion import convert_to_analog
 from aihwkit.optim import AnalogSGD, AnalogAdam
-import aihwkit.optim.lrtt_grad_accum_patch  # noqa: F401  (per-micro-batch tile.update + LRTT A/B snapshot)
+import aihwkit.optim.lrtt_grad_accum_patch  # noqa: F401  (per-micro-batch tile.update + LR-TT A/B snapshot)
 
 from aihwkit.simulator.configs.devices import LinearStepDevice, SoftBoundsDevice, FloatingPointDevice, IdealDevice, ConstantStepDevice
 from aihwkit.simulator.configs import SingleRPUConfig
@@ -319,7 +319,7 @@ DYNAMIC_TE_POWER = 1.0
 TE_WARMUP_STEPS = 0
 TE_WARMUP_SCHEDULE = []
 
-# Fixed LRTT parameters
+# Fixed LR-TT parameters
 REINIT_GAIN = 1.0
 TRANSFER_METHOD = "onehot"  # "onehot", "direct", or "set"
 AB_DEVICE = "constantstepideal"  # "6t1c", "linearstep", "linearstepideal", "constantstep", "constantstepideal", "constantstep6t1cgamma", "fp", or "ideal"
@@ -354,7 +354,7 @@ IO_NOISE = True  # If False, disable out_noise (resolution kept)
 FORWARD_INJECT = False  # If True, add the auxiliary A*B product to the forward pass (W_eff = C + alpha*A*B)
 IS_PERFECT = False  # If True, forward/backward use ideal FP matmul (no ADC/DAC/noise)
 NO_QUANT = False  # If True, disable DAC/ADC quantization (inp_res/out_res -> -1)
-ENCODER_ANALOG = True  # If True, non-LRTT encoder layers become frozen analog instead of digital
+ENCODER_ANALOG = True  # If True, non-LR-TT encoder layers become frozen analog instead of digital
 HEAD_ANALOG = False  # If True, qa_outputs -> frozen analog instead of digital
 BACKWARD_OUT_BOUND = 12.0  # Backward pass output bound (default 12.0)
 
@@ -367,28 +367,27 @@ OUT_NOISE = 0.04  # output noise of the analog forward and backward passes (--ou
 DAC_BITS = 8  # --dac-bits
 ADC_BITS = 8  # --adc-bits
 
-# Suggest ranges (low, high), all log-uniform, of the paper's studies;
-# README_optuna.md lists the studies that use each set.
+# Suggest ranges (low, high), all log-uniform; --search-space selects a set (default: rank with --rank-sweep, else general).
 SEARCH_SPACES = {
-    # FFN, ALL and study B (full 6T1C device model); contains the 'qkvo-r32' and 'rank' ranges
-    'paper': {'learning_rate': (8e-5, 2e-2), 'transfer_lr': (8e-6, 5e-2),
-              'transfer_every': (1, 500), 'fast_lr': (9e-3, 4.0), 'ab_dw_min': (7e-6, 5e-3)},
-    # QKVO at rank 32 (QKVO operating point)
+    # FFN, ALL and the af1nz1 study (6T1C device model); default without --rank-sweep
+    'general': {'learning_rate': (8e-5, 2e-2), 'transfer_lr': (8e-6, 5e-2),
+                'transfer_every': (1, 500), 'fast_lr': (9e-3, 4.0), 'ab_dw_min': (7e-6, 5e-3)},
+    # QKVO study at rank 32 (operating point)
     'qkvo-r32': {'learning_rate': (8e-5, 2e-2), 'transfer_lr': (1e-4, 3e-2),
                  'transfer_every': (1, 80), 'fast_lr': (7e-2, 2.0), 'ab_dw_min': (3e-5, 6e-4)},
-    # study A (asymmetric A/B device; AF = 1 anchor)
+    # af1nz0 study (6T1C asymmetry; r_AF = 1 set)
     'wide': {'learning_rate': (1e-4, 2e-2), 'transfer_lr': (6e-6, 2e-2),
              'transfer_every': (1, 700), 'fast_lr': (9e-3, 6.0), 'ab_dw_min': (5e-6, 4e-2)},
-    # QKVO rank sweep (--rank-sweep, rank_exp 0..6)
+    # default of --rank-sweep (rank_exp 0..6)
     'rank': {'learning_rate': (7e-4, 9e-3), 'transfer_lr': (1e-4, 3e-2),
              'transfer_every': (1, 80), 'fast_lr': (3e-2, 0.9), 'ab_dw_min': (2e-5, 7e-4)},
 }
-SEARCH_SPACE = 'paper'  # --search-space
+SEARCH_SPACE = 'general'  # --search-space
 RANK = 32  # --rank: LR-TT rank (power of two); rank_exp = log2(RANK) is recorded as a fixed param
 RANK_SWEEP = False  # --rank-sweep: search rank_exp in 0..6 instead
 
 # LoRA target options: which layers have trainable A/B tiles (LORA_TARGET_MODULES below)
-# - none: no LRTT layers
+# - none: no LR-TT layers
 # - qkv: only query, key, value
 # - qkvo: query, key, value and the attention output projection (default)
 # - ffn: FFN layers (intermediate.dense, output.dense)
@@ -396,7 +395,7 @@ RANK_SWEEP = False  # --rank-sweep: search rank_exp in 0..6 instead
 LORA_TARGET = "qkvo"  # default, can be set via --lora-target
 HEAD_LAYER = "train"  # default, can be set via --head-layer (train | freeze) - qa_outputs for SQuAD
 LORA_TARGET_MODULES = {
-    "none": [],  # Empty = no layers converted to LRTT
+    "none": [],  # Empty = no layers converted to LR-TT
     "qonly": ["query"],  # Query only (12 layers)
     "konly": ["key"],  # Key only (12 layers)
     "vonly": ["value"],  # Value only (12 layers)
@@ -404,7 +403,6 @@ LORA_TARGET_MODULES = {
     "qkvo": ["query", "key", "value", "attention.output"],  # Q/K/V + attention output (48 layers)
     "ffn": (["intermediate", "output.dense"], ["attention"]),  # FFN only (24 layers)
     "dense": ["dense"],  # All layers with "dense" (excludes qkv) (36 layers)
-    "allnobn": None,  # Same as all (no bottleneck in BERT) (72 layers)
     "all": None,  # None means all encoder layers (no filtering) (72 layers)
 }
 
@@ -434,13 +432,7 @@ OPT_CONFIG = {
 
 
 def get_study_name_suffix():
-    """Generate study name suffix based on optimizer config.
-
-    The device, out-scaling, encoder, transfer-LR and multi-level markers are
-    added when a setting differs from a reference configuration (6t1c A/B
-    device, softboundsideal C device, trainable out scaling, scaled transfer
-    LR, ...); this scheme gives the study names of the paper's studies.
-    """
+    """Study-name suffix derived from the configuration."""
     opt = OPT_CONFIG['optimizer'].lower().replace('analog', '')
     suffix = opt
 
@@ -450,6 +442,8 @@ def get_study_name_suffix():
 
     if not OPT_CONFIG['tune_wd']:
         suffix += "_nowd"
+    # '_nomom' and '_nonest' are added for every optimizer (they only change the
+    # update of AnalogSGD) so that the names match those of the existing studies.
     if not OPT_CONFIG['tune_momentum']:
         suffix += "_nomom"
     if not OPT_CONFIG['tune_nesterov']:
@@ -548,7 +542,7 @@ def get_study_name_suffix():
 
 
 # =============================================================================
-# LRTT Device Functions
+# LR-TT Device Functions
 # =============================================================================
 
 def _create_ab_device(tau_sec=0.0, dw_min=0.001981, multilevel=None, device_name=None,
@@ -800,7 +794,7 @@ def _apply_quant_bits(rpu_config, dac_bits, adc_bits):
     """Override forward/backward DAC (inp_res) and ADC (out_res) from bit-counts.
 
     Applied in BOTH create_lrtt_config and the create_frozen_analog_config standalone
-    branch so every analog path (LRTT layers AND none-mode frozen layers) gets identical
+    branch so every analog path (LR-TT layers AND none-mode frozen layers) gets identical
     quantization. The derived frozen branch inherits via deepcopy of forward/backward.
     Has no effect under is_perfect (aihwkit ignores all IOParameters then).
     """
@@ -847,7 +841,7 @@ def _any_layer_io_override():
 
 
 def create_frozen_analog_config(lrtt_config=None, out_noise=0.0, dac_bits=None, adc_bits=None):
-    """Create analog config for non-LRTT encoder layers (frozen analog).
+    """Create analog config for non-LR-TT encoder layers (frozen analog).
 
     If lrtt_config is provided, derived from its C tile settings.
     Otherwise, creates a standalone config with default C tile settings.
@@ -903,7 +897,7 @@ def create_lrtt_config(rank, transfer_every, transfer_lr, fast_lr, reinit_mode,
                        a_weight_scaling_omega=None, b_weight_scaling_omega=None,
                        lora_alpha=1.0,
                        dac_bits=None, adc_bits=None):
-    """Create LRTT RPU configuration for analog layers.
+    """Create LR-TT RPU configuration for analog layers.
 
     Per-tile parameters (each can differ between A and B):
       - tau_sec, dw_min, multilevel, reset_std: applied to LinearStepDevice instances
@@ -973,7 +967,6 @@ def create_lrtt_config(rank, transfer_every, transfer_lr, fast_lr, reinit_mode,
     device_config.transfer_lr = transfer_lr
     device_config.units_in_mbatch = True
     device_config.transfer_method = TRANSFER_METHOD
-    device_config.update_mode = "lora"
     device_config.a_init_mode = "zero"
     device_config.forward_inject = FORWARD_INJECT
     device_config.ab_io_perfect = OPT_CONFIG.get('ab_io_perfect', False)
@@ -1030,13 +1023,13 @@ def list_linear_layers(model):
 
 
 def get_lrtt_target_module_names(lora_target):
-    """Get module name patterns for LRTT conversion based on lora_target.
+    """Get module name patterns for LR-TT conversion based on lora_target.
 
-    Returns list of substrings that identify which encoder layers should be LRTT.
-    Returns [] for none (no LRTT layers).
+    Returns list of substrings that identify which encoder layers should be LR-TT.
+    Returns [] for none (no LR-TT layers).
     """
     if lora_target == "none":
-        return []  # Empty = no layers converted to LRTT
+        return []  # Empty = no layers converted to LR-TT
     elif lora_target == "qonly":
         return ["query"]  # Query only (12 layers)
     elif lora_target == "konly":
@@ -1051,8 +1044,6 @@ def get_lrtt_target_module_names(lora_target):
         return (["intermediate", "output.dense"], ["attention"])  # FFN only (24 layers)
     elif lora_target == "dense":
         return ["dense"]  # All layers with "dense" in name (excludes qkv) (36 layers)
-    elif lora_target == "allnobn":
-        return None  # Same as all (no bottleneck in BERT) (72 layers)
     elif lora_target == "all":
         # All encoder linear layers (exclude embeddings, qa_outputs)
         return None  # None means all encoder layers (72 layers)
@@ -1061,10 +1052,10 @@ def get_lrtt_target_module_names(lora_target):
 
 
 def create_model(params):
-    """Create BERT QA model with selective LRTT analog layers.
+    """Create BERT QA model with selective LR-TT analog layers.
 
     Architecture:
-        - LRTT target layers (--lora-target) -> LRTT analog
+        - LR-TT target layers (--lora-target) -> LR-TT analog
         - Non-target encoder layers -> FROZEN (analog with --encoder-analog, the default;
           digital with --no-encoder-analog)
         - qa_outputs -> digital, TRAINABLE (weight + bias) with --head-layer train
@@ -1072,12 +1063,12 @@ def create_model(params):
         - Embeddings -> digital, FROZEN
 
     LoRA target options (--lora-target):
-        - qkv: Q/K/V layers -> LRTT analog (36 layers)
-        - qkvo: Q/K/V and attention output layers -> LRTT analog (48 layers)
-        - ffn: FFN layers -> LRTT analog (24 layers)
-        - all: all encoder layers -> LRTT analog (72 layers)
+        - qkv: Q/K/V layers -> LR-TT analog (36 layers)
+        - qkvo: Q/K/V and attention output layers -> LR-TT analog (48 layers)
+        - ffn: FFN layers -> LR-TT analog (24 layers)
+        - all: all encoder layers -> LR-TT analog (72 layers)
 
-    LRTT layers have:
+    LR-TT layers have:
         - A/B tiles: TRAINABLE (pulsed updates)
         - C tile: pretrained weights, changed only by transfers
         - out_scaling: TRAINABLE with --learn-out-scaling (off by default)
@@ -1087,11 +1078,11 @@ def create_model(params):
 
     model = AutoModelForQuestionAnswering.from_pretrained(MODEL_NAME)
 
-    # Get LRTT target patterns
+    # Get LR-TT target patterns
     lrtt_patterns = get_lrtt_target_module_names(LORA_TARGET)
 
     def is_lrtt_target(layer_name):
-        """Check if layer should be converted to LRTT Analog."""
+        """Check if layer should be converted to LR-TT Analog."""
         # qa_outputs is always digital
         if "qa_outputs" in layer_name:
             return False
@@ -1107,7 +1098,7 @@ def create_model(params):
             return included and not any(p in layer_name for p in exclude)
         return any(p in layer_name for p in lrtt_patterns)
 
-    # Build exclude list: all layers that should NOT be converted to LRTT
+    # Build exclude list: all layers that should NOT be converted to LR-TT
     all_linear_names = list_linear_layers(model)
     exclude_modules = []
     for name in all_linear_names:
@@ -1119,9 +1110,9 @@ def create_model(params):
     exclude_modules.append("qa_outputs")
     exclude_modules = list(set(exclude_modules))  # Remove duplicates
 
-    # Step 1: Convert only LRTT target layers to LRTT Analog (skip if none mode)
+    # Step 1: Convert only LR-TT target layers to LR-TT Analog (skip if none mode)
     if LORA_TARGET == "none":
-        # none: no LRTT conversion (frozen analog layers may still follow in Step 1.5)
+        # none: no LR-TT conversion (frozen analog layers may still follow in Step 1.5)
         analog_count = 0
     else:
         te = int(params["transfer_every"])
@@ -1160,7 +1151,7 @@ def create_model(params):
             adc_bits=params.get("adc_bits"),
         )
 
-        # Convert to analog with exclusions (only LRTT targets get converted).
+        # Convert to analog with exclusions (only LR-TT targets get converted).
         # Per-module IO bits: with LAYER_IO_BITS overrides, convert each bit-group in its
         # own pass (build-time bits - post-conversion override does NOT propagate to tiles).
         if not _any_layer_io_override():
@@ -1176,7 +1167,7 @@ def create_model(params):
                 _cfg = _copy.deepcopy(lrtt_config)
                 _apply_quant_bits(_cfg, _gd, _ga)
                 _excl = [_n for _n in all_linear_names if _n not in _names]
-                # inplace=True: from the 2nd group on, the model already holds LRTT tiles
+                # inplace=True: from the 2nd group on, the model already holds LR-TT tiles
                 # from earlier groups; the default copy would rebuild them on CPU.
                 model = convert_to_analog(model, _cfg, exclude_modules=_excl, inplace=True)
 
@@ -1184,13 +1175,11 @@ def create_model(params):
         analog_count = sum(1 for m in model.modules() if isinstance(m, AnalogLinear))
 
     # Step 1.5: Convert remaining encoder layers to frozen analog (if enabled)
-    # Already-converted LRTT layers (AnalogLinear) are naturally skipped by convert_to_analog
+    # Already-converted LR-TT layers (AnalogLinear) are naturally skipped by convert_to_analog
     frozen_analog_count = 0
-    # In BERT "allnobn" is identical to "all" (no bottleneck layers): every encoder layer
-    # is already an LRTT layer, so both skip the frozen-conversion pass.
-    any_frozen_analog = (ENCODER_ANALOG and LORA_TARGET not in ("all", "allnobn")) or HEAD_ANALOG
+    any_frozen_analog = (ENCODER_ANALOG and LORA_TARGET != "all") or HEAD_ANALOG
     if any_frozen_analog:
-        # Collect existing tile IDs (LRTT sub-tiles) before frozen conversion
+        # Collect existing tile IDs (LR-TT sub-tiles) before frozen conversion
         existing_tile_ids = set()
         for m in model.modules():
             if isinstance(m, AnalogLinear):
@@ -1200,7 +1189,7 @@ def create_model(params):
         frozen_exclude = []
         if not HEAD_ANALOG:
             frozen_exclude.append("qa_outputs")
-        if not ENCODER_ANALOG or LORA_TARGET in ("all", "allnobn"):
+        if not ENCODER_ANALOG or LORA_TARGET == "all":
             for name in all_linear_names:
                 if "encoder" in name:
                     frozen_exclude.append(name)
@@ -1210,9 +1199,9 @@ def create_model(params):
                 _lc, out_noise=params.get("out_noise", 0.0),
                 dac_bits=params.get("dac_bits"), adc_bits=params.get("adc_bits"),
             )
-            # inplace=True keeps the LRTT tiles (and the ids collected above) as they are;
+            # inplace=True keeps the LR-TT tiles (and the ids collected above) as they are;
             # the default inplace=False deep-copies the model, which replaces the tile
-            # objects and rebuilds the LRTT inner tiles on the CPU.
+            # objects and rebuilds the LR-TT inner tiles on the CPU.
             model = convert_to_analog(model, frozen_config, exclude_modules=frozen_exclude,
                                       inplace=True)
         else:
@@ -1228,21 +1217,21 @@ def create_model(params):
                     _lc, out_noise=params.get("out_noise", 0.0), dac_bits=_gd, adc_bits=_ga,
                 )
                 _excl = [_n for _n in all_linear_names if _n not in _names]
-                # inplace=True required (see comment above): the model already holds LRTT
+                # inplace=True required (see comment above): the model already holds LR-TT
                 # tiles here; a copy would break tile ids and CUDA placement.
                 model = convert_to_analog(model, _cfg, exclude_modules=_excl, inplace=True)
         frozen_analog_count = sum(1 for m in model.modules() if isinstance(m, AnalogLinear)) - analog_count
 
         # Hook frozen analog tile updates to no-op (prevent optimizer from modifying weights).
         # AnalogSGD/Adam calls tile.update() on ALL analog tiles unconditionally;
-        # LRTT tiles are already hooked in lrtt_tile.py, but frozen analog tiles need this.
+        # LR-TT tiles are already hooked in lrtt_tile.py, but frozen analog tiles need this.
         def _frozen_noop_update(x_input, d_input, *args, **kwargs):
             return None
 
         # Bypass AnalogFunction.apply() for frozen tiles to avoid activation/gradient
         # saving overhead. AnalogFunction saves input 3x (autograd ctx, analog_input list,
         # analog_grad_output list) for weight updates that never happen on frozen tiles.
-        # This custom Function matches LRTT C tile behavior (direct tile call).
+        # This custom Function matches LR-TT C tile behavior (direct tile call).
         import types
         class _FrozenAnalogFwd(torch.autograd.Function):
             @staticmethod
@@ -1273,7 +1262,7 @@ def create_model(params):
 
         for mod_name, m in model.named_modules():
             if isinstance(m, AnalogLinear):
-                # LRTT layers are recognized by module name as well as by tile id, so they
+                # LR-TT layers are recognized by module name as well as by tile id, so they
                 # are never frozen, even if a conversion pass replaced the tile objects.
                 if is_lrtt_target(mod_name):
                     continue
@@ -1285,7 +1274,7 @@ def create_model(params):
                         tile.update = _frozen_noop_update
                         tile.forward = types.MethodType(_frozen_analog_forward, tile)
 
-        # Check at build time that no LRTT tile received the frozen no-op update.
+        # Check at build time that no LR-TT tile received the frozen no-op update.
         _locked_lrtt = 0
         for _mn, _mm in model.named_modules():
             if isinstance(_mm, AnalogLinear) and is_lrtt_target(_mn):
@@ -1293,17 +1282,17 @@ def create_model(params):
                     if getattr(_t.update, "__name__", "") == "_frozen_noop_update":
                         _locked_lrtt += 1
         assert _locked_lrtt == 0, (
-            f"{_locked_lrtt} LRTT tiles were frozen-hooked (update no-op). "
-            "This disables LRTT learning entirely - check convert_to_analog inplace/copy."
+            f"{_locked_lrtt} LR-TT tiles carry the frozen-tile update; "
+            "LR-TT tiles must stay trainable."
         )
 
     total_params = sum(p.numel() for p in model.parameters())
     trainable_before = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"  LRTT Analog layers: {analog_count}, Frozen analog layers: {frozen_analog_count}")
+    print(f"  LR-TT analog layers: {analog_count}, Frozen analog layers: {frozen_analog_count}")
     print(f"  Total params: {total_params:,}, Trainable (before grad set): {trainable_before:,}")
 
     # Step 2: Set requires_grad
-    # - LRTT layers: A/B TRAINABLE; C tile bias and out scaling as set by lrtt_tile.py
+    # - LR-TT layers: A/B TRAINABLE; C tile bias and out scaling as set by lrtt_tile.py
     #   (train_c_bias, mapping_c.learn_out_scaling)
     # - qa_outputs: TRAINABLE if HEAD_LAYER=="train", else FROZEN
     # - LayerNorm: TRAINABLE
@@ -1665,7 +1654,7 @@ def _ab_reset_std():
 def suggest_params(trial):
     """Draw the trial's hyperparameters.
 
-    Returns (hp, params): hp holds the optimizer settings, params the LRTT,
+    Returns (hp, params): hp holds the optimizer settings, params the LR-TT,
     device and IO settings consumed by create_model(). Ranges come from
     SEARCH_SPACES[SEARCH_SPACE]; fixed values are suggested as single-value
     distributions so that they are recorded in the journal.
@@ -1673,7 +1662,7 @@ def suggest_params(trial):
     space = SEARCH_SPACES[SEARCH_SPACE]
     learning_rate = trial.suggest_float('learning_rate', *space['learning_rate'], log=True)
 
-    # LRTT parameters: skip sweep if --no-transfer (A/B frozen, no transfer happens)
+    # LR-TT parameters: skip sweep if --no-transfer (A/B frozen, no transfer happens)
     if OPT_CONFIG['no_transfer']:
         transfer_lr = 0.1        # fixed (unused without transfer)
         transfer_every = 999999999
@@ -1848,10 +1837,9 @@ def suggest_params(trial):
 
 
 def objective(trial, train_loader, eval_features, eval_examples, tokenizer):
-    # Per-trial gradient accumulation: a trial enqueued again after an out-of-memory error
-    # carries its factor in user_attrs ("retry_grad_accum", set via enqueue_trial), so any
-    # process that runs it uses that factor. Other trials use --grad-accum-steps and the
-    # base train loader.
+    # Per-trial gradient accumulation: a trial enqueued with a factor in user_attrs
+    # (retry_grad_accum) runs with that factor in any process; other trials use
+    # --grad-accum-steps and the base train loader.
     global GRAD_ACCUM_STEPS
     GRAD_ACCUM_STEPS = int(trial.user_attrs.get("retry_grad_accum", _DEFAULT_GRAD_ACCUM))
     train_loader = _loader_for_grad_accum(train_loader, GRAD_ACCUM_STEPS)
@@ -1905,8 +1893,9 @@ def objective(trial, train_loader, eval_features, eval_examples, tokenizer):
                     model.parameters(), lr=learning_rate, weight_decay=weight_decay,
                 )
         else:
-            # Analog optimizers: required for LRTT tiles and frozen analog tiles
-            # (AnalogSGD/Adam calls analog_ctx.reset() to prevent memory leak)
+            # Analog optimizers: required for LR-TT tiles and frozen analog tiles
+            # (AnalogSGD/AnalogAdam apply the tile updates from the stored inputs and
+            # gradients, then clear them with analog_ctx.reset())
             if optimizer_name == "AnalogSGD":
                 optimizer = AnalogSGD(
                     model.parameters(), lr=learning_rate,
@@ -2255,11 +2244,11 @@ def main():
     parser.add_argument('--rank', type=int, default=RANK,
                         help=f'LR-TT rank, a power of two (default: {RANK})')
     parser.add_argument('--rank-sweep', action='store_true',
-                        help="Search rank_exp in 0..6 (rank 1..64) with the ranges of the rank "
-                             "sweep (--search-space rank) instead of fixing --rank")
+                        help="Search rank_exp in 0..6 (rank 1..64) instead of fixing --rank "
+                             "(suggest ranges: --search-space, default rank)")
     parser.add_argument('--search-space', type=str, default=None, choices=sorted(SEARCH_SPACES),
-                        help="Suggest ranges of the paper's studies, listed in README_optuna.md "
-                             "(default: 'rank' with --rank-sweep, else 'paper')")
+                        help="Set of suggest ranges in SEARCH_SPACES "
+                             "(default: rank with --rank-sweep, else general)")
     parser.add_argument('--ab-bits', type=int, default=AB_MULTILEVEL_BITS,
                         help=f'A/B multi-level bits, w_max - w_min = 2^bits * ab_dw_min (default: {AB_MULTILEVEL_BITS})')
     parser.add_argument('--c-dw-min', type=float, default=C_DW_MIN,
@@ -2285,13 +2274,13 @@ def main():
     parser.add_argument('--ab-io-perfect', action='store_true',
                         help='Make A/B tiles fully ideal (no out_noise/ADC/DAC) - digital adapter model')
     parser.add_argument('--lora-target', type=str, default=LORA_TARGET,
-                        choices=['none', 'qonly', 'konly', 'vonly', 'qkv', 'qkvo', 'ffn', 'dense', 'allnobn', 'all'],
+                        choices=['none', 'qonly', 'konly', 'vonly', 'qkv', 'qkvo', 'ffn', 'dense', 'all'],
                         help=f'LR-TT target layers (default: {LORA_TARGET})')
     parser.add_argument('--head-layer', type=str, default=HEAD_LAYER,
                         choices=['train', 'freeze'],
                         help='qa_outputs layer: train or freeze (default: train)')
     add_switch('encoder-analog', 'no-encoder-analog', 'encoder_analog', ENCODER_ANALOG,
-               'Map non-LRTT encoder layers to frozen analog tiles', 'Keep non-LRTT encoder layers digital')
+               'Map non-LR-TT encoder layers to frozen analog tiles', 'Keep non-LR-TT encoder layers digital')
     add_switch('head-analog', 'no-head-analog', 'head_analog', HEAD_ANALOG,
                'Map qa_outputs to a frozen analog tile', 'Keep qa_outputs digital')
     parser.add_argument('--backward-out-bound', type=float, default=BACKWARD_OUT_BOUND,
@@ -2325,7 +2314,7 @@ def main():
     RESULTS = os.path.abspath(args.results_dir)
     BATCH_SIZE = args.batch_size
     GRAD_ACCUM_STEPS = args.grad_accum_steps
-    _DEFAULT_GRAD_ACCUM = GRAD_ACCUM_STEPS  # per-trial default ga (non-retry trials)
+    _DEFAULT_GRAD_ACCUM = GRAD_ACCUM_STEPS  # per-trial default ga (trials without a stored factor)
     N_EPOCHS = args.epochs
     WARMUP_STEPS = args.warmup_steps
     TRANSFER_METHOD = args.transfer_method
@@ -2335,7 +2324,7 @@ def main():
     C_DEVICE = args.c_device
     RANK = args.rank
     RANK_SWEEP = args.rank_sweep
-    SEARCH_SPACE = args.search_space or ('rank' if RANK_SWEEP else 'paper')
+    SEARCH_SPACE = args.search_space or ('rank' if RANK_SWEEP else 'general')
     AB_MULTILEVEL_BITS = args.ab_bits
     C_DW_MIN = args.c_dw_min
     AB_RESET_STD = args.ab_reset_std
@@ -2413,24 +2402,24 @@ def main():
 
     # Trials left in the RUNNING state by a terminated process are marked FAIL. Only the
     # first process of a study in a results directory does this; it creates the lock file
-    # _zombie_cleanup_<study>.lock, so later processes leave the RUNNING trials of other
+    # _stale_trial_cleanup_<study>.lock, so later processes leave the RUNNING trials of other
     # processes untouched.
-    zombie_lock = os.path.join(RESULTS, f"_zombie_cleanup_{study_name}.lock")
-    if not os.path.exists(zombie_lock):
-        n_zombie = 0
+    cleanup_lock = os.path.join(RESULTS, f"_stale_trial_cleanup_{study_name}.lock")
+    if not os.path.exists(cleanup_lock):
+        n_stale = 0
         for t in existing_trials:
             if t.state == TrialState.RUNNING:
                 study.tell(t.number, state=TrialState.FAIL)
-                n_zombie += 1
-        if n_zombie > 0:
-            print(f"[Cleanup] Marked {n_zombie} zombie RUNNING trial(s) as FAIL.")
+                n_stale += 1
+        if n_stale > 0:
+            print(f"[Cleanup] Marked {n_stale} stale RUNNING trial(s) as FAIL.")
         # Create lock so subsequent workers skip cleanup
-        with open(zombie_lock, 'w') as f:
+        with open(cleanup_lock, 'w') as f:
             f.write(str(os.getpid()))
 
     print(f"Study: {study_name}, Device: {DEVICE}, New trials: {args.n_trials}")
 
-    # Run trials with OOM recovery via process restart
+    # Run the trials; a trial enqueued again continues in a new process
     initial_complete = sum(1 for t in study.trials if t.state == TrialState.COMPLETE)
 
     def _restart_with_remaining(remaining):
@@ -2458,12 +2447,12 @@ def main():
             n_trials=args.n_trials,
             catch=(Exception,),
             show_progress_bar=False,
-            callbacks=[_oom_restart_callback],
+            callbacks=[_requeue_callback],
         )
-    except _OOMRestart:
+    except _RestartProcess:
         current_complete = sum(1 for t in study.trials if t.state == TrialState.COMPLETE)
         remaining = max(1, args.n_trials - (current_complete - initial_complete))
-        print(f"\n[OOM Recovery] Restarting process for {remaining} remaining trials...")
+        print(f"\n[requeue] Restarting the process for {remaining} remaining trials...")
         _restart_with_remaining(remaining)
 
     print_study_summary(study)
@@ -2497,8 +2486,8 @@ def main():
     print(f"All trials saved to: {all_trials_file}")
 
 
-class _OOMRestart(BaseException):
-    """Raised to trigger process restart after OOM.
+class _RestartProcess(BaseException):
+    """Raised to continue the study in a new process after a trial was enqueued again.
 
     Inherits from BaseException (not Exception) so that
     study.optimize(catch=(Exception,)) does not swallow it.
@@ -2506,8 +2495,9 @@ class _OOMRestart(BaseException):
     pass
 
 
-def _oom_restart_callback(study, trial):
-    """Optuna callback: on OOM, enqueue a retry carrying its ga (user_attrs) and restart process."""
+def _requeue_callback(study, trial):
+    """Optuna callback: enqueue a failed trial again (CUDA memory errors with the next
+    larger gradient-accumulation factor) and continue in a new process."""
     if trial.state == TrialState.FAIL:
         err = trial.user_attrs.get("error", "")
         is_oom = any(k in err.lower() for k in ("out of memory", "cublas", "cudacachingallocator"))
@@ -2521,9 +2511,8 @@ def _oom_restart_callback(study, trial):
             divisors = sorted(d for d in range(1, BATCH_SIZE + 1) if BATCH_SIZE % d == 0)
             larger = [d for d in divisors if d > trial_ga]
             if not larger:
-                print(f"\n[OOM Recovery] Cannot reduce micro-batch below 1 "
-                      f"(BATCH_SIZE={BATCH_SIZE}, already at max GRAD_ACCUM={trial_ga}). "
-                      f"Skipping retry.")
+                print(f"\n[requeue] Trial {trial.number}: grad_accum_steps is already {trial_ga} "
+                      f"(micro-batch 1); not enqueued again.")
                 return
             new_grad_accum = larger[0]
             micro_bs = BATCH_SIZE // new_grad_accum
@@ -2533,17 +2522,17 @@ def _oom_restart_callback(study, trial):
             study.enqueue_trial(dict(trial.params),
                                 user_attrs={"retry_grad_accum": new_grad_accum, "retry_of": trial.number})
 
-            print(f"\n[OOM Recovery] Trial {trial.number} OOM. "
-                  f"Enqueued retry with grad_accum={new_grad_accum}, micro_bs={micro_bs}; restarting process.")
-            raise _OOMRestart()
+            print(f"\n[requeue] Trial {trial.number} enqueued again with grad_accum_steps={new_grad_accum} "
+                  f"(micro-batch {micro_bs}); restarting the process.")
+            raise _RestartProcess()
         elif is_cuda_assert:
             # Other CUDA runtime error (NVML or internal assert): enqueue the trial again
             # with the same factor and continue in a new process.
             study.enqueue_trial(dict(trial.params),
                                 user_attrs={"retry_grad_accum": trial_ga, "retry_of": trial.number})
-            print(f"\n[Retry] Trial {trial.number}: CUDA error, enqueued again "
-                  f"(ga={trial_ga}); restarting the process.")
-            raise _OOMRestart()
+            print(f"\n[requeue] Trial {trial.number} enqueued again "
+                  f"(grad_accum_steps={trial_ga}); restarting the process.")
+            raise _RestartProcess()
 
 
 if __name__ == "__main__":

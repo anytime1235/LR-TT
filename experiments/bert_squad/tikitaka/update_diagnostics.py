@@ -14,27 +14,33 @@ Supports two modes:
      3. optimizer.step()
      4. diag.snapshot_after_step()   -> compare w_after vs w_before
 
-  B) grad_accum > 1 (microbatch accumulation):
+  B) grad_accum > 1 (microbatch accumulation, one tile.update() per microbatch):
      For each microbatch m:
        1. loss.backward()
-       2. diag.accumulate_microbatch()  -> G_l += d_m^T @ x_m (CPU)
-       3. p.reset() clears analog_ctx
+       2. diag.snapshot_weights_before() (first microbatch) -> w_before
+       3. diag.accumulate_microbatch()  -> G_l += d_m^T @ x_m (CPU)
+       4. tile.update(x_m, d_m), then p.reset() clears analog_ctx
      At accumulation boundary:
-       4. diag.snapshot_before_step()   -> uses accumulated G_l + capture w_before
-       5. optimizer.step()
-       6. diag.snapshot_after_step()    -> compare w_after vs w_before
+       5. diag.snapshot_before_step()   -> uses accumulated G_l and w_before
+       6. optimizer.step() (digital parameters)
+       7. diag.snapshot_after_step()    -> compare w_after vs w_before
 
 For BERT AnalogLinear (non-indexed case):
-  x_input: cat(ctx.analog_input, axis=-1 if in_trans else 0)
-  d_input: cat(ctx.analog_grad_output, axis=-1 if out_trans else 0)
-  Target: -lr * d_input.T @ x_input -> shape [out_features, in_features]
+  x_input: cat(ctx.analog_input, axis=-1 if in_trans else 0), flattened to N rows
+  d_input: cat(ctx.analog_grad_output, axis=-1 if out_trans else 0), flattened to N rows
+  Target, shape [out_features, in_features]:
+    A) -lr * d_input.T @ x_input / N
+    B) -lr * G_l
 
-Update management (UM) - matches aihwkit defaults:
+Update management (UM), as in aihwkit (PulsedUpdateMetaParameter::performUpdateManagement),
+with x_max = max|x| and d_max = max|d| over the rows of one update call:
   update_bl_management=True:
-    BL = min(ceil(lr * x_max * d_max / dw_min), desired_bl)
+    k = lr * x_max * alpha * d_max / dw_min   where alpha = um_grad_scale (default 1.0)
+    BL = min(ceil(k), desired_bl)
     A_base = B_base = sqrt(lr / (dw_min * BL))
   update_management=True:
-    gamma = x_max / (alpha * d_max)      where alpha = um_grad_scale (default 1.0)
+    d_val = alpha * d_max, multiplied by desired_bl / k when k > desired_bl
+    gamma = sqrt(x_max / d_val)
     A = A_base * gamma
     B = B_base / gamma
   Per-element pulse probabilities:
@@ -157,7 +163,7 @@ class UpdateDiagnostics:
         return registry
 
     def _compute_um_scaling(self, x_abs_max, d_abs_max):
-        """Compute UM-aware scaling factors matching aihwkit behavior.
+        """Compute the UM scaling factors (BL, gamma, A, B) as aihwkit performUpdateManagement().
 
         Returns dict with BL_eff, gamma, A, B, p_max, q_max.
         """
@@ -170,16 +176,21 @@ class UpdateDiagnostics:
                 "p_clipped": 0, "q_clipped": 0,
             }
         # update_bl_management: dynamic BL
-        bl_call = math.ceil(self.lr * x_abs_max * d_abs_max / self.dw_min)
+        d_val = self.um_grad_scale * d_abs_max
+        k_val = self.lr * x_abs_max * d_val / self.dw_min
+        bl_call = math.ceil(k_val)
         bl_eff = min(bl_call, self.desired_bl) if bl_call > 0 else self.desired_bl
 
         # Base scaling
         A_base = math.sqrt(self.lr / (self.dw_min * bl_eff))
 
-        # update_management: gamma balancing
-        gamma = x_abs_max / (self.um_grad_scale * d_abs_max)
+        # update_management: d_val is limited so that x is not clipped, then
+        # A and B are rebalanced by sqrt(x_max / d_val)
+        if k_val > self.desired_bl:
+            d_val *= self.desired_bl / k_val
+        gamma = math.sqrt(x_abs_max / d_val)
         A = A_base * gamma
-        B = A_base / gamma  # B_base == A_base, then /gamma
+        B = A_base / gamma  # B_base == A_base
 
         # Max pulse probabilities (before clipping)
         p_max = A * d_abs_max
@@ -494,7 +505,7 @@ class UpdateDiagnostics:
                 recovery_ratio = cum_actual_norm / max(cum_target_norm, 1e-12)
 
                 # ============================================================
-                # Mu distribution - accumulated target (total expected pulses)
+                # Mu distribution of the target update (expected pulses per element)
                 # ============================================================
                 mu_eff = delta_target.abs() / self.dw_min
                 eff_frac_mu_lt_1 = (mu_eff < 1.0).float().mean().item()
@@ -563,7 +574,7 @@ class UpdateDiagnostics:
                     "recovery_ratio": recovery_ratio,
                     "cum_nsr": cum_nsr,
                     "cum_eff_bits": cum_eff_bits,
-                    # Effective mu of the accumulated update (full batch)
+                    # Effective mu of the target update
                     "eff_frac_mu_lt_1": eff_frac_mu_lt_1,
                     "eff_frac_mu_lt_0p25": eff_frac_mu_lt_0p25,
                     "eff_mu_p50": eff_mu_p50,
@@ -580,7 +591,7 @@ class UpdateDiagnostics:
                 })
 
                 # ============================================================
-                # UM-aware pulse probability (matches aihwkit tile.update())
+                # UM-aware pulse probability (scaling of _compute_um_scaling)
                 # ============================================================
                 if key in self._mb_scaling and self._mb_scaling[key]:
                     sc_list = self._mb_scaling[key]
@@ -683,7 +694,7 @@ class UpdateDiagnostics:
                 })
                 record.update(_um_defaults())
 
-            # TTv1: fast tile (A) weight distribution
+            # TTv1: auxiliary (fast) tile weight distribution
             if self.method == "ttv1":
                 try:
                     sub_tiles = list(entry["module"].analog_tiles())

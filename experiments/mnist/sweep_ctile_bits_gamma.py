@@ -4,12 +4,13 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 
-"""C-tile bit x gamma 2D sweep for LRTT.
+"""C-tile bit x gamma 2D sweep for LR-TT.
 
-6 bit levels x 6 gamma levels = 36 cells, 20 Optuna trials each (tlr search).
+6 bit levels x 6 gamma levels = 36 cells, N_TRIALS Optuna trials each
+(tlr search, --n-trials).
 All cells: rank=8, TE=10, lr=0.11577, lifetime=46505, omega=0.6 (decay mode).
 A/B tiles: 6T1C-calibrated device. C-tile: LinearStepDevice with
-dw_min = 2 / 2^bits and gamma_up = gamma_down = gamma.
+dw_min = 2 / 2^bits and gamma_up = gamma_down = gamma (core asymmetry factor AF^C).
 
 Usage:
   python sweep_ctile_bits_gamma.py
@@ -62,17 +63,17 @@ dt_batch_sec = -TAU_SEC * math.log(1 - 1.0 / LIFETIME)
 AB_LIFETIME = 1.0 / (1 - math.exp(-dt_batch_sec / TAU_SEC))
 
 transform = transforms.Compose([transforms.ToTensor(), transforms.Normalize((0.1307,), (0.3081,))])
-train_loader = val_loader = None
+train_loader = test_loader = None
 
 
 def load_data(data_dir):
     train_loader = DataLoader(
         datasets.MNIST(data_dir, download=True, train=True, transform=transform),
         batch_size=BATCH_SIZE, shuffle=True, num_workers=4, pin_memory=True)
-    val_loader = DataLoader(
+    test_loader = DataLoader(
         datasets.MNIST(data_dir, download=True, train=False, transform=transform),
         batch_size=BATCH_SIZE, shuffle=False, num_workers=2, pin_memory=True)
-    return train_loader, val_loader
+    return train_loader, test_loader
 
 
 def create_model(dw_min, gamma, tlr):
@@ -94,8 +95,8 @@ def create_model(dw_min, gamma, tlr):
         dw_min_std=0.0, dw_min_dtod=0.0,
         w_max_dtod=0.0, w_min_dtod=0.0, write_noise_std=0.0,
     )
-    # Transfer every TE mini-batches with the constant transfer rate tlr; core
-    # weight scaling omega 0.6 (README.md, "Common training setting")
+    # Transfer every TE mini-batches with the constant transfer rate tlr;
+    # core weight scaling omega 0.6
     device_config = PythonLRTTDevice(
         rank=RANK, transfer_every=TE, units_in_mbatch=True,
         lora_alpha=1.0, reinit_gain=1.0,
@@ -105,7 +106,6 @@ def create_model(dw_min, gamma, tlr):
     )
     device_config.transfer_lr = tlr
     device_config.forward_inject = False
-    device_config.update_mode = "lora"
     device_config.transfer_mode = "off"
 
     rpu_config = PythonLRTTRPUConfig(device=device_config)
@@ -144,7 +144,7 @@ def run_trial(dw_min, gamma, tlr):
         model.eval()
         correct = total = 0
         with torch.no_grad():
-            for data, target in val_loader:
+            for data, target in test_loader:
                 data = data.to(DEVICE, non_blocking=True).view(data.shape[0], -1)
                 target = target.to(DEVICE, non_blocking=True)
                 correct += model(data).argmax(dim=1).eq(target).sum().item()
@@ -167,7 +167,7 @@ def run_trial(dw_min, gamma, tlr):
 
 
 def main():
-    global train_loader, val_loader
+    global train_loader, test_loader
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", default="./data", help="MNIST root (downloaded if missing)")
     parser.add_argument("--results-dir", default="./results")
@@ -179,13 +179,13 @@ def main():
     bits_list, gammas, n_trials = args.bits, args.gammas, args.n_trials
     output_dir = os.path.join(args.results_dir, "ctile_bits_gamma_sweep")
     os.makedirs(output_dir, exist_ok=True)
-    train_loader, val_loader = load_data(args.data_dir)
+    train_loader, test_loader = load_data(args.data_dir)
 
     total_cells = len(bits_list) * len(gammas)
     total_trials = total_cells * n_trials
 
     print("=" * 70)
-    print("C-TILE BIT x GAMMA 2D SWEEP (LRTT, tlr Optuna search)")
+    print("C-TILE BIT x GAMMA 2D SWEEP (LR-TT, tlr Optuna search)")
     print("=" * 70)
     print(f"Bits: {bits_list}")
     print(f"Gammas: {gammas}")

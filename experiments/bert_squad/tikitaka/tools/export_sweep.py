@@ -8,13 +8,12 @@
 
 Handles both layouts by walking for config.json:
   fixed mode : <root>/<run>/config.json + training_log.csv [+ summary.json]
-  tpe mode   : <root>/<study>/trial_XXXX/config.json  (+ <root>/db/<study>.db)
+  tpe mode   : <root>/<study>/trial_<NNNN>/config.json  (+ <root>/db/<study>.db)
 
 Writes runs.csv (one row per run directory with hyperparameters, F1 and EM),
 epoch_metrics.csv (one row per evaluated epoch) and runs.json (the rows plus
 config.json, summary.json and the per-epoch metrics), and copies the study
-databases and the top-level *.log and pids.txt files of <sweep_root> into
-<out_dir>.
+databases and the top-level *.log files of <sweep_root> into <out_dir>.
 
 best_em is the EM of the best-F1 epoch in training_log.csv. transfer_every,
 which Optuna stores as an index into its choices, is decoded and checked
@@ -237,8 +236,8 @@ def main():
     rows.sort(key=lambda r: (str(r["group"]), r["trial"] if r["trial"] is not None else -1))
     with open(os.path.join(out, "runs.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)
-    # a sweep where every run died before its first eval has no epoch rows; still
-    # write the header so the file exists and the empty run set is visible
+    # a sweep without an evaluated epoch has no epoch rows; the header is still
+    # written so that the file exists
     EPOCH_COLS = ["label", "run", "trial", "n_bits", "n_bits_slow", "epoch",
                   "step", "loss", "f1", "em", "wall_time_s"]
     with open(os.path.join(out, "epoch_metrics.csv"), "w", newline="") as f:
@@ -248,7 +247,7 @@ def main():
         json.dump(full, f, indent=2)
     for db in glob.glob(os.path.join(root, "db", "*.db")):
         shutil.copy2(db, os.path.join(out, os.path.basename(db)))
-    for log in glob.glob(os.path.join(root, "*.log")) + glob.glob(os.path.join(root, "pids.txt")):
+    for log in glob.glob(os.path.join(root, "*.log")):
         shutil.copy2(log, os.path.join(out, os.path.basename(log)))
 
     print(f"[export] {label}: {len(rows)} runs, {len(epoch_rows)} epoch rows -> {out}")

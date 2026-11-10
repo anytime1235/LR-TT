@@ -4,13 +4,10 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 #
-# I/O-precision probe (Fig. 5d): FFN1 at 5 and 6 bit, all other sublayer groups
-# at 8 bit. Each run trains for 4 epochs; the FFN1 5- and 6-bit bars of Fig. 5d
-# are the F1 after the first epoch ("Epoch 1 F1" in the log, epoch-1 row of
-# training_log.csv). The other bars of Fig. 5d come from the one-epoch launchers
-# run_qkv_individual_sensitivity.sh, run_sensitivity_sweep_1ep.sh and
-# run_sensitivity_sweep_QKVO_1ep.sh.
-# Settings shared by the probe launchers (see README.md): ideal device (FP32
+# I/O-precision probe: FFN1 at 5 and 6 bit, all other sublayer groups
+# at 8 bit, 4 epochs per run; the F1 after every epoch is logged ("Epoch <n> F1")
+# and written to training_log.csv.
+# Settings shared by the probe launchers: ideal device (FP32
 # weight update), all 72 encoder linear layers analog, IO 8 bit with AbsMax
 # noise management and no output noise; --per-layer-bits sets the forward and
 # backward DAC/ADC resolution of the probed group in all 12 layers.
@@ -54,7 +51,7 @@ echo "============================================"
 echo "[$(date +%H:%M)] All runs completed"
 echo "============================================"
 
-# Summary: F1 after the first epoch (the value shown in Fig. 5d)
+# Summary: F1 after the first epoch
 echo ""
 echo "=== SUMMARY ==="
 for B in 5 6; do

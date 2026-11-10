@@ -26,15 +26,13 @@ factors are B (M x r) and A (r x N), and the transferred product is BA.
 
 from dataclasses import dataclass, field
 from typing import List, Optional, Any, Dict
-import warnings
 
 from aihwkit.simulator.configs.devices import PulsedDevice, ConstantStepDevice, LinearStepDevice
-from aihwkit.simulator.parameters.enums import RPUDataType
 from aihwkit.simulator.parameters.helpers import _PrintableMixin
 from aihwkit.simulator.parameters.mapping import MappingParameter
 
 
-@dataclass  
+@dataclass
 class PythonLRTTDevice(_PrintableMixin):
     """Parameters of an LR-TT block.
 
@@ -89,7 +87,8 @@ class PythonLRTTDevice(_PrintableMixin):
     """Learning rate of the A/B weight updates.
     In auto_scale_mode='none': lr_eff = fast_lr.
     In auto_scale_mode='shared'/'separate': fast_lr is normalized by the signal EMA.
-    With use_manual_scaling=True in rpu_config.update the A/B tiles are updated
+    With use_manual_scaling=True (and update_management=False,
+    update_bl_management=False) in rpu_config.update the A/B tiles are updated
     with learning rate 1 and the pulse probabilities follow from the manual scales."""
 
     auto_scale_mode: str = "none"
@@ -103,7 +102,8 @@ class PythonLRTTDevice(_PrintableMixin):
     Bx and A^T d."""
 
     auto_momentum: float = 0.99
-    """EMA momentum for auto-scale signal tracking. tau = (1 - auto_momentum) / m_batch.
+    """EMA momentum for auto-scale signal tracking: tau = (1 - auto_momentum) / N
+    per sample, N = number of rows of the update (e.g. tokens).
     Higher values = smoother EMA, slower adaptation. Must be in (0, 1)."""
 
     reinit_gain: float = 1.0
@@ -124,6 +124,8 @@ class PythonLRTTDevice(_PrintableMixin):
     """Initialization of A:
     - 'zero': reset through the device reset (reset_columns), i.e. the reset
       value of the device plus reset_std noise; exactly zero for floating-point tiles
+      (with transfer_rank_schedule='round_robin' and transfer_ranks_per_step < rank,
+      the reinitialized columns are set to 0)
     - 'kaiming': Kaiming-uniform draw scaled by reinit_gain
     """
 
@@ -207,45 +209,6 @@ class PythonLRTTDevice(_PrintableMixin):
     two_amp_ratio: float = 0.5
     """Ratio a1/a2 for two-amplitude method. Default is 0.5."""
 
-    # === Update mode ===
-    update_mode: str = "lora"
-    """A/B update mode without forward injection:
-    - 'lora': LR-TT update from the projections: A is updated with (Bx, d) and
-      B with (x, A^T d) (with forward injection, autograd gives the same update)
-    - 'reconstruction': gradient-reconstruction update that drives A @ B toward
-      the negative gradient, with L2 and stabilizer terms (recon_* parameters)
-    Default is 'lora'."""
-
-    # === Reconstruction update parameters (update_mode='reconstruction') ===
-    recon_lambda_a: float = 1e-3
-    """L2 regularization coefficient for A in reconstruction loss."""
-
-    recon_lambda_b: float = 1e-3
-    """L2 regularization coefficient for B in reconstruction loss."""
-
-    recon_use_scalar_stabilizer: bool = False
-    """Use scalar approximation for stabilizer terms (BB^T ~ sB*I, A^TA ~ sA*I).
-    Disabled by default."""
-
-    recon_use_exact_gram: bool = False
-    """Use the exact Gram matrices (BB^T, A^TA) in the stabilizer terms at every
-    step (reads A and B and computes two rank x rank products)."""
-
-    recon_exact_gram_every: int = 0
-    """Use the exact Gram matrices every N steps (0 = disabled)."""
-
-    recon_ema_beta: float = 0.9
-    """EMA decay of the norm estimates sA, sB of the scalar stabilizer."""
-
-    recon_lr_scale: float = 1.0
-    """Learning rate scale of the reconstruction updates (lr_rec = lr * recon_lr_scale)."""
-
-    recon_clip_norm: float = 10.0
-    """Maximum Frobenius norm of A and B. Only used if recon_use_clip_norm=True."""
-
-    recon_use_clip_norm: bool = False
-    """Enable norm clipping for A,B. Disabled by default."""
-
     # === Transfer method ===
     transfer_method: str = "onehot"
     """Transfer method:
@@ -280,7 +243,7 @@ class PythonLRTTDevice(_PrintableMixin):
     (is_perfect: no out_noise / ADC / DAC / bound on A & B forward and
     backward). Models the A/B low-rank update as a digital adapter while
     keeping the visible C tile non-ideal."""
-    
+
     correct_gradient_magnitudes: bool = False
     """If True, divide the transfer LR by the effective A/B learning rate
     (lr_eff_a, lr_eff_b or their geometric mean, see transfer_fast_lr_ref)."""
@@ -304,8 +267,7 @@ class PythonLRTTDevice(_PrintableMixin):
 
     # === C tile bias ===
     train_c_bias: bool = False
-    """Allow C tile bias to be trainable. Default False (frozen).
-    Set True for scratch training where bias needs to be learned."""
+    """Train the digital bias of the C tile. Default False: the bias keeps its initial value."""
 
     # === Dynamic transfer period ===
     dynamic_te: bool = False
@@ -357,10 +319,6 @@ class PythonLRTTDevice(_PrintableMixin):
     """Number of ranks written per pulsed update in transfer_method='direct'
     (None = all selected ranks at once)."""
 
-    columns_mode: bool = True
-    """Not read by LRTTSimulatorTile; the one-hot transfer always reads A with
-    forward and B with backward passes."""
-
     # === Devices ===
     unit_cell_devices: List[PulsedDevice] = field(default_factory=lambda: [
         ConstantStepDevice(dw_min=0.01, w_min=-1.0, w_max=1.0),
@@ -369,15 +327,6 @@ class PythonLRTTDevice(_PrintableMixin):
     ])
     """Devices of the [A, B, C] tiles. A FloatingPointDevice gives a
     FloatingPointTile, any other device an AnalogTile."""
-
-    # === Bit-length management dictionaries ===
-    ab_bl_mgmt: Optional[Dict[str, Any]] = None
-    """Not read by LRTTSimulatorTile. The bit length of the A/B updates is set by
-    rpu_config.update.desired_bl, a_desired_bl and b_desired_bl."""
-
-    transfer_bl_mgmt: Optional[Dict[str, Any]] = None
-    """Not read by LRTTSimulatorTile. The bit length of the transfer into C is
-    set by c_desired_bl (default: rpu_config.update.desired_bl)."""
 
     # === Separate A/B scaling parameters ===
     # When use_manual_scaling=True in UpdateParameters, these override the global scales
@@ -410,34 +359,36 @@ class PythonLRTTDevice(_PrintableMixin):
 
     log_ab_scaling_every: int = 10
     """Log x,d max values every N steps (only when log_ab_scaling=True)."""
-    
+
     def __post_init__(self):
         """Validate configuration parameters."""
         # Validate fast_lr and auto-scale
         if self.fast_lr <= 0:
             raise ValueError(f"fast_lr must be positive, got {self.fast_lr}")
         if self.auto_scale_mode not in ["none", "shared", "separate"]:
-            raise ValueError(f"auto_scale_mode must be 'none', 'shared', or 'separate', got '{self.auto_scale_mode}'")
+            raise ValueError("auto_scale_mode must be 'none', 'shared', or 'separate', "
+                             f"got '{self.auto_scale_mode}'")
         if not (0.0 < self.auto_momentum < 1.0):
             raise ValueError(f"auto_momentum must be in (0, 1), got {self.auto_momentum}")
         if self.transfer_fast_lr_ref not in ["A", "B", "geomean"]:
-            raise ValueError(f"transfer_fast_lr_ref must be 'A', 'B', or 'geomean', got '{self.transfer_fast_lr_ref}'")
+            raise ValueError("transfer_fast_lr_ref must be 'A', 'B', or 'geomean', "
+                             f"got '{self.transfer_fast_lr_ref}'")
 
         # Validate rank
         if self.rank <= 0:
             raise ValueError(f"rank must be positive, got {self.rank}")
-            
+
         # Validate transfer parameters
         if self.transfer_every <= 0:
             raise ValueError(f"transfer_every must be positive, got {self.transfer_every}")
-            
+
         if self.transfer_lr <= 0:
             raise ValueError(f"transfer_lr must be positive, got {self.transfer_lr}")
-            
-        # Validate LoRA parameters
+
+        # Validate lora_alpha and reinit_gain
         if self.lora_alpha < 0:
             raise ValueError(f"lora_alpha must be non-negative, got {self.lora_alpha}")
-            
+
         if self.reinit_gain < 0:
             raise ValueError(f"reinit_gain must be non-negative, got {self.reinit_gain}")
 
@@ -453,7 +404,8 @@ class PythonLRTTDevice(_PrintableMixin):
         # Validate multi_read_mode
         valid_read_modes = ["average", "per_read"]
         if self.multi_read_mode not in valid_read_modes:
-            raise ValueError(f"multi_read_mode must be one of {valid_read_modes}, got '{self.multi_read_mode}'")
+            raise ValueError(f"multi_read_mode must be one of {valid_read_modes}, "
+                             f"got '{self.multi_read_mode}'")
 
         # Validate dynamic TE parameters
         if self.dynamic_te_power <= 0:
@@ -464,7 +416,8 @@ class PythonLRTTDevice(_PrintableMixin):
             raise ValueError(f"dynamic_te_max must be positive or None, got {self.dynamic_te_max}")
         if (self.dynamic_te_min is not None and self.dynamic_te_max is not None
                 and self.dynamic_te_min > self.dynamic_te_max):
-            raise ValueError(f"dynamic_te_min ({self.dynamic_te_min}) must be <= dynamic_te_max ({self.dynamic_te_max})")
+            raise ValueError(f"dynamic_te_min ({self.dynamic_te_min}) must be <= "
+                             f"dynamic_te_max ({self.dynamic_te_max})")
 
         # Validate read_n_avg
         if self.read_n_avg < 1:
@@ -480,27 +433,11 @@ class PythonLRTTDevice(_PrintableMixin):
         if not (0 < self.two_amp_ratio < 1.0):
             raise ValueError(f"two_amp_ratio must be in (0, 1), got {self.two_amp_ratio}")
 
-        # Validate update_mode
-        valid_update_modes = ["lora", "reconstruction"]
-        if self.update_mode not in valid_update_modes:
-            raise ValueError(f"update_mode must be one of {valid_update_modes}, got '{self.update_mode}'")
-
-        # Validate reconstruction parameters
-        if self.recon_lambda_a < 0:
-            raise ValueError(f"recon_lambda_a must be non-negative, got {self.recon_lambda_a}")
-        if self.recon_lambda_b < 0:
-            raise ValueError(f"recon_lambda_b must be non-negative, got {self.recon_lambda_b}")
-        if not (0 < self.recon_ema_beta < 1):
-            raise ValueError(f"recon_ema_beta must be in (0, 1), got {self.recon_ema_beta}")
-        if self.recon_lr_scale <= 0:
-            raise ValueError(f"recon_lr_scale must be positive, got {self.recon_lr_scale}")
-        if self.recon_clip_norm <= 0:
-            raise ValueError(f"recon_clip_norm must be positive, got {self.recon_clip_norm}")
-
         # Validate transfer_mode
         valid_transfer_modes = ["pilot", "sigma_delta", "off"]
         if self.transfer_mode not in valid_transfer_modes:
-            raise ValueError(f"transfer_mode must be one of {valid_transfer_modes}, got '{self.transfer_mode}'")
+            raise ValueError(f"transfer_mode must be one of {valid_transfer_modes}, "
+                             f"got '{self.transfer_mode}'")
 
         # Validate transfer_micro_steps
         if self.transfer_micro_steps < 1:
@@ -508,7 +445,8 @@ class PythonLRTTDevice(_PrintableMixin):
 
         # Validate transfer_pilot_frac
         if not (0.0 < self.transfer_pilot_frac < 1.0):
-            raise ValueError(f"transfer_pilot_frac must be in (0, 1), got {self.transfer_pilot_frac}")
+            raise ValueError("transfer_pilot_frac must be in (0, 1), "
+                             f"got {self.transfer_pilot_frac}")
 
         # Validate sd_quantum
         if self.sd_quantum is not None and self.sd_quantum <= 0:
@@ -517,47 +455,30 @@ class PythonLRTTDevice(_PrintableMixin):
         # Validate transfer_rank_schedule
         valid_rank_schedules = ["all", "round_robin"]
         if self.transfer_rank_schedule not in valid_rank_schedules:
-            raise ValueError(f"transfer_rank_schedule must be one of {valid_rank_schedules}, got '{self.transfer_rank_schedule}'")
+            raise ValueError(f"transfer_rank_schedule must be one of {valid_rank_schedules}, "
+                             f"got '{self.transfer_rank_schedule}'")
 
         # Validate transfer_ranks_per_step
         if self.transfer_ranks_per_step < 1:
-            raise ValueError(f"transfer_ranks_per_step must be >= 1, got {self.transfer_ranks_per_step}")
+            raise ValueError("transfer_ranks_per_step must be >= 1, "
+                             f"got {self.transfer_ranks_per_step}")
         if self.transfer_ranks_per_step > self.rank:
-            raise ValueError(f"transfer_ranks_per_step ({self.transfer_ranks_per_step}) must be <= rank ({self.rank})")
+            raise ValueError(f"transfer_ranks_per_step ({self.transfer_ranks_per_step}) "
+                             f"must be <= rank ({self.rank})")
 
         # Validate rank_chunk
         if self.rank_chunk is not None and self.rank_chunk <= 0:
             raise ValueError(f"rank_chunk must be positive or None, got {self.rank_chunk}")
-            
+
         # Validate unit cell devices
         if len(self.unit_cell_devices) != 3:
-            raise ValueError(f"Must provide exactly 3 unit_cell_devices for [fastA, fastB, visible], got {len(self.unit_cell_devices)}")
-            
+            raise ValueError("Must provide exactly 3 unit_cell_devices for the A, B and C tiles, "
+                             f"got {len(self.unit_cell_devices)}")
+
         # Set default rank_chunk
         if self.rank_chunk is None:
             self.rank_chunk = self.rank
-            
-        # Initialize BL management if not provided
-        if self.ab_bl_mgmt is None:
-            self.ab_bl_mgmt = {}
-        if self.transfer_bl_mgmt is None:
-            self.transfer_bl_mgmt = {}
-    
-    def get_device_for_tile(self, tile_type: str) -> PulsedDevice:
-        """Get device configuration for specific tile type.
-        
-        Args:
-            tile_type: 'fastA', 'fastB', or 'visible'
-            
-        Returns:
-            Device configuration for the specified tile
-        """
-        tile_map = {'fastA': 0, 'fastB': 1, 'visible': 2}
-        if tile_type not in tile_map:
-            raise ValueError(f"Unknown tile_type '{tile_type}', must be one of {list(tile_map.keys())}")
-            
-        return self.unit_cell_devices[tile_map[tile_type]]
-    
+
     def to_controller_kwargs(self) -> Dict[str, Any]:
         """Convert to LRTTController constructor arguments.
 
@@ -578,8 +499,6 @@ class PythonLRTTDevice(_PrintableMixin):
             'scale_transfer_lr': self.scale_transfer_lr,
             'transfer_fast_lr_ref': self.transfer_fast_lr_ref,
             'rank_chunk': self.rank_chunk,
-            'ab_bl_mgmt': self.ab_bl_mgmt,
-            'transfer_bl_mgmt': self.transfer_bl_mgmt,
             'forward_inject': self.forward_inject,
             'dynamic_te': self.dynamic_te,
             'dynamic_te_power': self.dynamic_te_power,
@@ -589,7 +508,6 @@ class PythonLRTTDevice(_PrintableMixin):
             'te_warmup_steps': self.te_warmup_steps,
             'num_reads': self.num_reads,
             'multi_read_mode': self.multi_read_mode,
-            'update_mode': self.update_mode,
             'transfer_method': self.transfer_method,
             'transfer_rank_schedule': self.transfer_rank_schedule,
             'transfer_ranks_per_step': self.transfer_ranks_per_step,
@@ -615,29 +533,12 @@ class PythonLRTTDevice(_PrintableMixin):
             # Two-amplitude settings
             'two_amp_enabled': self.two_amp_enabled,
             'two_amp_ratio': self.two_amp_ratio,
-            # Reconstruction parameters
-            'recon_lambda_a': self.recon_lambda_a,
-            'recon_lambda_b': self.recon_lambda_b,
-            'recon_use_scalar_stabilizer': self.recon_use_scalar_stabilizer,
-            'recon_use_exact_gram': self.recon_use_exact_gram,
-            'recon_exact_gram_every': self.recon_exact_gram_every,
-            'recon_ema_beta': self.recon_ema_beta,
-            'recon_lr_scale': self.recon_lr_scale,
-            'recon_clip_norm': self.recon_clip_norm,
-            'recon_use_clip_norm': self.recon_use_clip_norm,
-            # Separate A/B scaling
-            'a_x_scaling': self.a_x_scaling,
-            'a_d_scaling': self.a_d_scaling,
-            'b_x_scaling': self.b_x_scaling,
-            'b_d_scaling': self.b_d_scaling,
             # Logging of the A/B update inputs
             'log_ab_scaling': self.log_ab_scaling,
             'log_ab_scaling_every': self.log_ab_scaling_every,
-            # Separate BL for C tile
-            'c_desired_bl': self.c_desired_bl,
         }
         return kwargs
-    
+
     @classmethod
     def from_attributes(cls, source) -> 'PythonLRTTDevice':
         """Create a PythonLRTTDevice from the LR-TT attributes of another object.
@@ -672,21 +573,22 @@ class PythonLRTTPreset(_PrintableMixin):
     """
 
     @staticmethod
-    def idealized(rank: int = 4, transfer_every: int = 32, lora_alpha: float = 1.0) -> PythonLRTTDevice:
+    def idealized(rank: int = 4, transfer_every: int = 32,
+                  lora_alpha: float = 1.0) -> PythonLRTTDevice:
         """LR-TT with aihwkit's IdealizedPresetDevice (symmetric ConstantStepDevice) for all tiles.
 
         Args:
-            rank: LoRA rank
-            transfer_every: Transfer frequency
-            lora_alpha: LoRA scaling factor
-            
+            rank: Rank of the auxiliary factors
+            transfer_every: Transfer period in samples (units_in_mbatch=False)
+            lora_alpha: Scale alpha of A @ B
+
         Returns:
             Idealized PythonLRTTDevice configuration
         """
         from aihwkit.simulator.presets.devices import IdealizedPresetDevice
-        
+
         ideal_device = IdealizedPresetDevice()
-        
+
         return PythonLRTTDevice(
             rank=rank,
             transfer_every=transfer_every,
@@ -695,16 +597,17 @@ class PythonLRTTPreset(_PrintableMixin):
             forward_inject=False,
             unit_cell_devices=[ideal_device, ideal_device, ideal_device]
         )
-    
+
     @staticmethod
-    def constant_step(rank: int = 4, transfer_every: int = 32, dw_min: float = 0.01) -> PythonLRTTDevice:
-        """LRTT with ConstantStepDevice for all tiles.
-        
+    def constant_step(rank: int = 4, transfer_every: int = 32,
+                      dw_min: float = 0.01) -> PythonLRTTDevice:
+        """LR-TT with ConstantStepDevice for all tiles.
+
         Args:
-            rank: LoRA rank
-            transfer_every: Transfer frequency  
+            rank: Rank of the auxiliary factors
+            transfer_every: Transfer period in samples (units_in_mbatch=False)
             dw_min: Minimum weight update step
-            
+
         Returns:
             ConstantStep PythonLRTTDevice configuration
         """
@@ -715,7 +618,7 @@ class PythonLRTTPreset(_PrintableMixin):
             w_min=-1.0,
             w_max=1.0
         )
-        
+
         return PythonLRTTDevice(
             rank=rank,
             transfer_every=transfer_every,
@@ -724,17 +627,19 @@ class PythonLRTTPreset(_PrintableMixin):
             forward_inject=False,
             unit_cell_devices=[device, device, device]
         )
-    
-    @staticmethod  
-    def lora_style(rank: int = 8, lora_alpha: float = 16.0, transfer_every: int = 1) -> PythonLRTTDevice:
+
+    @staticmethod
+    def lora_style(rank: int = 8, lora_alpha: float = 16.0,
+                   transfer_every: int = 1) -> PythonLRTTDevice:
         """LR-TT with frequent transfers (defaults: rank 8, lora_alpha 16, transfer_every 1).
 
         Uses correct_gradient_magnitudes=True and IdealizedPresetDevice for all tiles.
 
         Args:
-            rank: LoRA rank
-            lora_alpha: LoRA alpha
-            transfer_every: Transfer frequency (1 = every step)
+            rank: Rank of the auxiliary factors
+            lora_alpha: Scale alpha of A @ B
+            transfer_every: Transfer period in samples (units_in_mbatch=False);
+                1 gives a transfer after every update
 
         Returns:
             PythonLRTTDevice configuration
@@ -748,16 +653,17 @@ class PythonLRTTPreset(_PrintableMixin):
             reinit_gain=1.0,
             forward_inject=False,
             correct_gradient_magnitudes=True,  # transfer LR divided by the A/B learning rate
-            unit_cell_devices=[IdealizedPresetDevice(), IdealizedPresetDevice(), IdealizedPresetDevice()]
+            unit_cell_devices=[IdealizedPresetDevice(), IdealizedPresetDevice(),
+                               IdealizedPresetDevice()]
         )
-    
+
     @staticmethod
     def mixed_precision(rank: int = 4, transfer_every: int = 16) -> PythonLRTTDevice:
         """Mixed precision: fine-step C tile, coarse-step A/B tiles.
 
         Args:
-            rank: LoRA rank
-            transfer_every: Transfer frequency
+            rank: Rank of the auxiliary factors
+            transfer_every: Transfer period in samples (units_in_mbatch=False)
 
         Returns:
             Mixed precision PythonLRTTDevice configuration
@@ -767,7 +673,7 @@ class PythonLRTTPreset(_PrintableMixin):
 
         # C: dw_min 0.001, range [-2, 2]
         high_precision = ConstantStepDevice(dw_min=0.001, w_min=-2.0, w_max=2.0)
-        
+
         return PythonLRTTDevice(
             rank=rank,
             transfer_every=transfer_every,
@@ -776,7 +682,7 @@ class PythonLRTTPreset(_PrintableMixin):
             forward_inject=False,
             unit_cell_devices=[low_precision, low_precision, high_precision]
         )
-    
+
     @staticmethod
     def inference_optimized(rank: int = 2, lora_alpha: float = 0.5) -> PythonLRTTDevice:
         """LR-TT with transfer_every 1 and reinit_gain 0 (defaults: rank 2, lora_alpha 0.5).
@@ -784,8 +690,8 @@ class PythonLRTTPreset(_PrintableMixin):
         Forward injection is off and all tiles use IdealizedPresetDevice.
 
         Args:
-            rank: LoRA rank
-            lora_alpha: LoRA alpha
+            rank: Rank of the auxiliary factors
+            lora_alpha: Scale alpha of A @ B
 
         Returns:
             PythonLRTTDevice configuration
@@ -798,8 +704,8 @@ class PythonLRTTPreset(_PrintableMixin):
             lora_alpha=lora_alpha,
             reinit_gain=0.0,  # Kaiming draws scaled by 0
             forward_inject=False,  # forward pass through C only
-            columns_mode=True,  # not read by the tile
-            unit_cell_devices=[IdealizedPresetDevice(), IdealizedPresetDevice(), IdealizedPresetDevice()]
+            unit_cell_devices=[IdealizedPresetDevice(), IdealizedPresetDevice(),
+                               IdealizedPresetDevice()]
         )
 
     @staticmethod
@@ -810,15 +716,15 @@ class PythonLRTTPreset(_PrintableMixin):
         dw_min: float = 0.001,
         lifetime: float = 0.0,
     ) -> 'PythonLRTTDevice':
-        """LRTT with FloatingPoint A/B tiles and SoftBounds C tile.
+        """LR-TT with FloatingPoint A/B tiles and SoftBounds C tile.
 
         - A, B tiles: FloatingPointDevice (exact arithmetic, no noise)
         - C tile: SoftBoundsReferenceDevice (noise=0, w_max=1, w_min=-1)
 
         Args:
-            rank: LoRA rank dimension
-            transfer_every: Transfer frequency (steps)
-            lora_alpha: LoRA scaling factor
+            rank: Rank of the auxiliary factors
+            transfer_every: Transfer period in samples (units_in_mbatch=False)
+            lora_alpha: Scale alpha of A @ B
             dw_min: Minimum weight update step for C tile
             lifetime: Retention lifetime for C tile (0 = no decay)
 
@@ -895,15 +801,10 @@ class PythonLRTTPreset(_PrintableMixin):
             - capacitor retention: exponential decay toward 0 with time constant
               tau = 775.1 min (46505 s)
 
-        The LR-TT scripts of the BERT-base and MNIST experiments do not use this
-        preset; they define their 6T1C-based devices directly, with
-        write_noise_std = 0 (with retention in the MNIST scripts, without
-        retention, tau_sec = 0, in the BERT-base scripts).
-
         Args:
-            rank: LoRA rank dimension
-            transfer_every: Transfer frequency (steps)
-            lora_alpha: LoRA scaling factor
+            rank: Rank of the auxiliary factors
+            transfer_every: Transfer period in samples (units_in_mbatch=False)
+            lora_alpha: Scale alpha of A @ B
             dt_batch_sec: Assumed time per mini-batch in seconds (for 6T1C retention)
             include_retention: Whether to include retention effects for 6T1C
             c_device: Device for C tile. If None, IdealizedPresetDevice with
@@ -992,12 +893,12 @@ class PythonLRTTPreset(_PrintableMixin):
         lora_alpha: float = 1.0,
         dt_batch_sec: float = 1.0
     ) -> 'PythonLRTTDevice':
-        """LRTT with 6T1C A/B tiles and PCM C tile.
+        """LR-TT with 6T1C A/B tiles and PCM C tile.
 
         Args:
-            rank: LoRA rank dimension
-            transfer_every: Transfer frequency (steps)
-            lora_alpha: LoRA scaling factor
+            rank: Rank of the auxiliary factors
+            transfer_every: Transfer period in samples (units_in_mbatch=False)
+            lora_alpha: Scale alpha of A @ B
             dt_batch_sec: Assumed time per mini-batch in seconds
 
         Returns:
@@ -1019,12 +920,12 @@ class PythonLRTTPreset(_PrintableMixin):
         lora_alpha: float = 1.0,
         dt_batch_sec: float = 1.0
     ) -> 'PythonLRTTDevice':
-        """LRTT with 6T1C A/B tiles and RRAM C tile.
+        """LR-TT with 6T1C A/B tiles and RRAM C tile.
 
         Args:
-            rank: LoRA rank dimension
-            transfer_every: Transfer frequency (steps)
-            lora_alpha: LoRA scaling factor
+            rank: Rank of the auxiliary factors
+            transfer_every: Transfer period in samples (units_in_mbatch=False)
+            lora_alpha: Scale alpha of A @ B
             dt_batch_sec: Assumed time per mini-batch in seconds
 
         Returns:
@@ -1046,12 +947,12 @@ class PythonLRTTPreset(_PrintableMixin):
         lora_alpha: float = 1.0,
         dt_batch_sec: float = 1.0
     ) -> 'PythonLRTTDevice':
-        """LRTT with 6T1C A/B tiles and Idealized C tile.
+        """LR-TT with 6T1C A/B tiles and Idealized C tile.
 
         Args:
-            rank: LoRA rank dimension
-            transfer_every: Transfer frequency (steps)
-            lora_alpha: LoRA scaling factor
+            rank: Rank of the auxiliary factors
+            transfer_every: Transfer period in samples (units_in_mbatch=False)
+            lora_alpha: Scale alpha of A @ B
             dt_batch_sec: Assumed time per mini-batch in seconds
 
         Returns:
@@ -1074,14 +975,14 @@ class PythonLRTTPreset(_PrintableMixin):
         dt_batch_sec: float = 1.0,
         include_retention: bool = True
     ) -> 'PythonLRTTDevice':
-        """LRTT with 6T1C devices for ALL tiles (A, B, and C).
+        """LR-TT with 6T1C devices for ALL tiles (A, B, and C).
 
         All three tiles use identical 6T1C device characteristics.
 
         Args:
-            rank: LoRA rank dimension
-            transfer_every: Transfer frequency (steps)
-            lora_alpha: LoRA scaling factor
+            rank: Rank of the auxiliary factors
+            transfer_every: Transfer period in samples (units_in_mbatch=False)
+            lora_alpha: Scale alpha of A @ B
             dt_batch_sec: Assumed time per mini-batch in seconds (for retention)
             include_retention: Whether to include retention effects
 

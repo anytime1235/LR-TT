@@ -5,42 +5,43 @@
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 # ============================================================================
 # Tiki-Taka (ttv1) TPE study with all 72 encoder linear layers trained
-# (--target-layers all), fast_lr searched (Fig. 6a, Tiki-Taka ALL).
+# (--target-layers all), fast_lr searched (Tiki-Taka ALL baseline of the
+# mapped-layer comparison).
 #
-# Study ttv1_flr_all, ALL_N_TRIALS (default 20) trials, --tpe-startup-trials 5.
+# Study ttv1_flr_all, N_TRIALS trials, --tpe-startup-trials 5.
 # Trial 0 starts from the best trial of ttv1_flr_qkvo (run_allanalog_flr.sh):
 #     fast_lr 1.4449830545981817   transfer_lr 0.008554780925054559
 #     transfer_every 1             classifier_lr 0.002362382049063794
-# The Tiki-Taka ALL point of Fig. 6a uses the best trial of this study
-# (fast_lr 0.5604, transfer_lr 0.015402, transfer_every 3,
+# The Tiki-Taka ALL point of the mapped-layer comparison uses the best trial
+# of this study (fast_lr 0.56038, transfer_lr 0.015402, transfer_every 3,
 # classifier_lr 0.0056464).
 #
 # Search space
-#   fast_lr        log [0.05, 5.0]     pulse-count learning rate of the A tile
+#   fast_lr        log [0.05, 5.0]     pulse-count learning rate of the
+#                                      auxiliary tile
 #   classifier_lr  log [0.001, 0.008]  (ln_lr tied)
 #   transfer_lr    log [0.005, 1.0]
 #   transfer_every categorical {1, 2, 3}
 #   analog_lr      pinned (inert for ttv1, where fast_lr is the pulse-count
-#                  learning rate of the A tile)
+#                  learning rate of the auxiliary tile)
 #
 # Substrate `all`: all 72 encoder linear layers on analog tiles with IO, all of
-# them trained (same tile count as all_train_*). Other settings from
-# TTV1_COMMON (sweep_common.sh): auxiliary and core tile 10 bit ConstantStep,
-# w_max 1.0, IO 8 bit / out_noise 0.04 / out_bound 12.0 / AbsMax / Iterative,
-# gamma 0, 5 epochs, patience 2, batch 48, seed 42, warmup_ratio 0.039566,
-# min_lr_rate 0.0.
+# them trained (same tile count as all_train_*). Other settings (this launcher
+# and TTV1_COMMON of sweep_common.sh): auxiliary and core tile 10 bit
+# ConstantStep, w_max 1.0, IO 8 bit / out_noise 0.04 / out_bound 12.0 /
+# AbsMax / Iterative, gamma 0, 5 epochs, patience 2, batch 48, seed 42,
+# warmup_ratio 0.039566, min_lr_rate 0.0.
 #
 # usage:  GPU=0 bash run_all_flr.sh
-# Output: $RESULTS_ROOT/tiki_all_flr_20260803/ (db/, all/)
+# Output: $RESULTS_ROOT/tiki_all_flr/ (db/, all/)
 # ============================================================================
 set -uo pipefail
 
+N_TRIALS="${N_TRIALS:-20}"
 source "$(dirname "$0")/sweep_common.sh"
 
-BASE="$RESULTS/tiki_all_flr_20260803"
+BASE="$RESULTS/tiki_all_flr"
 GPU="${GPU:-0}"
-# ALL_N_TRIALS (default 20) sets the number of trials of this study.
-N_TRIALS="${ALL_N_TRIALS:-20}"
 
 # trial 0: best trial of ttv1_flr_qkvo (run_allanalog_flr.sh)
 A_FLR=1.4449830545981817

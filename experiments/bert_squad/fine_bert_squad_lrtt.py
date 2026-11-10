@@ -14,8 +14,8 @@ point of the paper (rank 32, rank-wise stochastic (onehot) transfer, 8-bit DAC/A
 out_noise 0.04, ideal constant-step A/B/C devices). A JSON file passed with --config
 overrides any of them:
 
-    python fine_bert_squad_lrtt.py --config configs/rank_sweep_onehot/fine_r32.json
-    python fine_bert_squad_lrtt.py --config configs/fig6c/gamma_r3p0.json --print-config
+    python fine_bert_squad_lrtt.py --config configs/operating_point/first_last_tiles.json
+    python fine_bert_squad_lrtt.py --config configs/asym_wmax_af0nz0/af3_wmax0p063.json --print-config
 
 Outputs (best-F1 weights, diagnostic JSON and plots) go to --output-dir, by default
 results/BERT_SQUAD_LRTT_FINE next to this script. See README_fine.md.
@@ -58,7 +58,7 @@ import evaluate
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "src"))
 from aihwkit.nn.conversion import convert_to_analog
 from aihwkit.optim import AnalogSGD, AnalogAdam
-import aihwkit.optim.lrtt_grad_accum_patch  # noqa: F401 (per-micro-batch tile.update, LRTT A/B snapshot)
+import aihwkit.optim.lrtt_grad_accum_patch  # noqa: F401 (per-micro-batch tile.update, LR-TT A/B snapshot)
 
 from aihwkit.simulator.configs.devices import LinearStepDevice, SoftBoundsDevice, FloatingPointDevice, IdealDevice, ConstantStepDevice
 from aihwkit.simulator.configs import SingleRPUConfig
@@ -109,19 +109,19 @@ MIN_LR_RATE = 0.0  # Fraction of peak LR (0 = decay to zero)
 # Optimizer
 OPTIMIZER = "AnalogAdam"  # "AnalogSGD" or "AnalogAdam"
 
-# LRTT parameters (QKVO operating point, rank 32)
+# LR-TT parameters (QKVO operating point, rank 32)
 LRTT_RANK = 32
 TRANSFER_EVERY = 8
 TRANSFER_LR = 0.0007873259241041807
 FAST_LR = 0.6757723272066278
 AUTO_SCALE_MODE = "none"  # Auto-scale mode: "none", "shared", or "separate"
 CORRECT_GRADIENT_MAGNITUDES = False  # Correct transfer magnitude by dividing by effective A/B LR
-REINIT_MODE = "decay"
+REINIT_MODE = "decay"  # A and B kept after every transfer (no reset)
 REINIT_GAIN = 1.0
 TRANSFER_METHOD = "onehot"  # "onehot", "direct", or "set"
 C_DW_MIN = 0.001953         # C tile dw_min (10bit)
 C_DESIRED_BL = 31           # C tile desired_bl (relevant for onehot/direct transfer)
-AB_DW_MIN = 0.0001231800451741122  # A/B tile dw_min (abml=10: w_max = 0.0631)
+AB_DW_MIN = 0.0001231800451741122  # A/B tile dw_min (AB_MULTILEVEL = 10: w_max = 0.0631)
 AB_DESIRED_BL = 31          # A/B tile desired_bl
 AB_MULTILEVEL = 10        # w_max = 2^AB_MULTILEVEL * AB_DW_MIN / 2
 AB_RESET_STD = 1e-30      # reset (capacitor discharge) std of the A/B devices
@@ -131,7 +131,7 @@ AB_DEVICE = "constantstepideal"  # "6t1c", "linearstep", "linearstepideal", "con
 A_DEVICE = None  # Optional override for the A tile device. None = use AB_DEVICE.
 B_DEVICE = None  # Optional override for the B tile device. None = use AB_DEVICE.
 C_DEVICE = "constantstepideal"   # "softboundsideal", "linearstepideal", "constantstep", "constantstepideal", "constantstep6t1cgamma", "ideal"
-# Asymmetry and variation of the "linearstepideal" A/B device (Fig. 6c, Supp. Fig. S8/S9
+# Asymmetry and variation of the "linearstepideal" A/B device (asymmetry and noise
 # sweeps). All zero = ideal device. The 6T1C reference values are gamma_up=-0.1678,
 # gamma_down=0.1410, dw_min_dtod=0.1, dw_min_std=0.3, up_down_dtod=0.01, w_max_dtod=0.05,
 # w_min_dtod=0.05, gamma_up_dtod=0.05, gamma_down_dtod=0.05 (and reset_std=0.01, see
@@ -188,7 +188,7 @@ TE_WARMUP_STEPS = 0
 TE_WARMUP_SCHEDULE = []
 
 # LoRA target options: which layers have trainable A/B tiles (LORA_TARGET_MODULES below)
-# - none: no LRTT layers
+# - none: no LR-TT layers
 # - qkv: only query, key, value
 # - qkvo: query, key, value and the attention output projection (default)
 # - ffn: FFN layers (intermediate.dense, output.dense)
@@ -197,11 +197,11 @@ AB_IO_PERFECT = False  # If True, A/B tiles fully ideal (no out_noise/ADC/DAC)
 LEARN_OUT_SCALING = False  # If True, C tile out_scaling is trainable
 LORA_TARGET = "qkvo"  # default
 HEAD_LAYER = "train"  # "train" or "freeze" for qa_outputs layer
-ENCODER_ANALOG = True  # If True, non-LRTT encoder layers become frozen analog instead of digital
+ENCODER_ANALOG = True  # If True, non-LR-TT encoder layers become frozen analog instead of digital
 HEAD_ANALOG = False  # If True, qa_outputs becomes frozen analog instead of digital
 BACKWARD_OUT_BOUND = 12.0  # Backward pass output bound (default 12.0)
 LORA_TARGET_MODULES = {
-    "none": [],  # Empty = no layers converted to LRTT
+    "none": [],  # Empty = no layers converted to LR-TT
     "qonly": ["query"],  # Query only (12 layers)
     "konly": ["key"],  # Key only (12 layers)
     "vonly": ["value"],  # Value only (12 layers)
@@ -209,7 +209,6 @@ LORA_TARGET_MODULES = {
     "qkvo": ["query", "key", "value", "attention.output"],  # Q/K/V + attention output (48 layers)
     "ffn": (["intermediate", "output.dense"], ["attention"]),  # FFN only (24 layers)
     "dense": ["dense"],  # All layers with "dense" (excludes qkv) (36 layers)
-    "allnobn": None,  # Same as all for BERT (no bottleneck) (72 layers)
     "all": None,  # None means all encoder layers (no filtering) (72 layers)
 }
 
@@ -222,11 +221,11 @@ DIAG_FULL_C = False        # also record the effective rank of the assembled (un
 # Per-layer tile selection. Reuses LORA_TARGET_MODULES vocabulary.
 #
 # Shorthand string:
-#   "first_last"  -> first & last LRTT-converted layer x LORA_TARGET modules (default)
-#   "all"         -> every LRTT-converted layer x LORA_TARGET modules
+#   "first_last"  -> the first and the last LR-TT tile of the model (default)
+#   "all"         -> every LR-TT tile of the model
 #
 # Explicit dict {layer_idx: module_selector}, module_selector being:
-#   "match"             - inherit LORA_TARGET (= this layer's LRTT-converted modules)
+#   "match"             - inherit LORA_TARGET (= this layer's LR-TT-converted modules)
 #   key from LORA_TARGET_MODULES - "qkvo"|"qkv"|"qonly"|"konly"|"vonly"|"ffn"|"dense"|"all"
 #   list of module names - e.g. ["query", "key"]
 #
@@ -236,13 +235,13 @@ DIAG_FULL_C = False        # also record the effective rank of the assembled (un
 #   {0: "qonly", 11: "qkvo"}                      # heterogeneous per layer
 #   {0: ["query","key"], 11: "match"}             # explicit module names
 #
-# Intersection rule: actual monitored set = LRTT-converted AND selected layers AND selected modules.
+# Intersection rule: actual monitored set = LR-TT-converted AND selected layers AND selected modules.
 # Empty intersection: warning + skip.
 DIAG_TILES = "first_last"
 
 # Rate limits (steps; <=0 means every step)
 ERANK_RATE_LIMIT_STEPS = 0    # erank/SVD cost gate
-HIST_RATE_STEPS = 1844        # weight + signal histogram cadence (= 1 epoch @ effective bs=48)
+HIST_RATE_STEPS = 1844        # weight + signal histogram cadence in steps (about one epoch at batch 48)
 
 # Per-group on/off. Each tracked tile records only the enabled groups.
 DIAG_GROUPS = {
@@ -291,7 +290,8 @@ def parse_args(argv=None):
     parser.add_argument("--print-config", action="store_true",
                         help="print the effective constants as JSON and exit")
     parser.add_argument("--output-dir", metavar="DIR",
-                        help=f"directory for the weights, diagnostic JSON and plots (default: {RESULTS})")
+                        help="directory for the weights, diagnostic JSON and plots "
+                             "(default: results/BERT_SQUAD_LRTT_FINE next to this script)")
     return parser.parse_args(argv)
 
 
@@ -317,7 +317,7 @@ def effective_config():
 
 
 # =============================================================================
-# LRTT Device Functions
+# LR-TT Device Functions
 # =============================================================================
 
 def _create_ab_device(tau_sec=None, dw_min=None, multilevel=None, device_name=None,
@@ -516,7 +516,7 @@ def _apply_quant_bits(rpu_config, dac_bits, adc_bits):
     """Override forward/backward DAC (inp_res) and ADC (out_res) from bit-counts.
 
     Applied in BOTH create_lrtt_config and the create_frozen_analog_config standalone
-    branch so every analog path (LRTT layers AND none-mode frozen layers) gets identical
+    branch so every analog path (LR-TT layers AND none-mode frozen layers) gets identical
     quantization. The derived frozen branch inherits via deepcopy of forward/backward.
     Has no effect under is_perfect (aihwkit ignores all IOParameters then).
     """
@@ -563,7 +563,7 @@ def _any_layer_io_override():
 
 
 def create_frozen_analog_config(lrtt_config=None, out_noise=0.0, dac_bits=None, adc_bits=None):
-    """Create analog config for non-LRTT encoder layers (frozen analog).
+    """Create analog config for non-LR-TT encoder layers (frozen analog).
 
     If lrtt_config is provided, derived from its C tile settings.
     Otherwise, creates a standalone config with default C tile settings.
@@ -576,7 +576,7 @@ def create_frozen_analog_config(lrtt_config=None, out_noise=0.0, dac_bits=None, 
         rpu_config.mapping = deepcopy(lrtt_config.device.mapping_c)
         rpu_config.forward = deepcopy(lrtt_config.forward)
         rpu_config.backward = deepcopy(lrtt_config.backward)
-        # Apply (possibly FFN-specific) bits, overriding the inherited LRTT quantization.
+        # Apply (possibly FFN-specific) bits, overriding the inherited LR-TT quantization.
         # No-op when dac_bits/adc_bits are None (default).
         _apply_quant_bits(rpu_config, dac_bits, adc_bits)
     else:
@@ -603,7 +603,7 @@ def create_frozen_analog_config(lrtt_config=None, out_noise=0.0, dac_bits=None, 
 
 
 def create_lrtt_config():
-    """Create LRTT RPU configuration for analog layers."""
+    """Create LR-TT RPU configuration for analog layers."""
     # A and B tile devices: independently overridable via A_DEVICE / B_DEVICE.
     # When both are None, both A and B use AB_DEVICE.
     a_device = _create_ab_device(device_name=A_DEVICE, reset_std=AB_RESET_STD)
@@ -645,7 +645,6 @@ def create_lrtt_config():
     device_config.transfer_lr = TRANSFER_LR
     device_config.units_in_mbatch = True
     device_config.transfer_method = TRANSFER_METHOD
-    device_config.update_mode = "lora"
     device_config.a_init_mode = "zero"
     device_config.forward_inject = FORWARD_INJECT
     device_config.fi_continuous_alpha = FI_CONTINUOUS_ALPHA
@@ -709,13 +708,13 @@ def count_analog_layers(model):
 
 
 def get_lrtt_target_module_names(lora_target):
-    """Get module name patterns for LRTT conversion based on lora_target.
+    """Get module name patterns for LR-TT conversion based on lora_target.
 
-    Returns list of substrings that identify which encoder layers should be LRTT.
-    Returns [] for none (no LRTT layers).
+    Returns list of substrings that identify which encoder layers should be LR-TT.
+    Returns [] for none (no LR-TT layers).
     """
     if lora_target == "none":
-        return []  # Empty = no layers converted to LRTT
+        return []  # Empty = no layers converted to LR-TT
     elif lora_target == "qonly":
         return ["query"]  # Query only (12 layers)
     elif lora_target == "konly":
@@ -730,8 +729,6 @@ def get_lrtt_target_module_names(lora_target):
         return (["intermediate", "output.dense"], ["attention"])  # FFN only (24 layers)
     elif lora_target == "dense":
         return ["dense"]  # All layers with "dense" in name (excludes qkv) (36 layers)
-    elif lora_target == "allnobn":
-        return None  # Same as all for BERT (no bottleneck) (72 layers)
     elif lora_target == "all":
         # All encoder linear layers (exclude embeddings, qa_outputs)
         return None  # None means all encoder layers (72 layers)
@@ -740,22 +737,22 @@ def get_lrtt_target_module_names(lora_target):
 
 
 def create_model():
-    """Create BERT QA model with selective LRTT analog layers.
+    """Create BERT QA model with selective LR-TT analog layers.
 
     Architecture:
-        - LRTT target layers (LORA_TARGET) -> LRTT analog
+        - LR-TT target layers (LORA_TARGET) -> LR-TT analog
         - Non-target encoder layers -> FROZEN (analog with ENCODER_ANALOG, else digital)
         - qa_outputs -> digital, TRAINABLE (weight + bias) with HEAD_LAYER == "train"
         - LayerNorm -> digital, TRAINABLE
         - Embeddings -> digital, FROZEN
 
     LoRA target options (LORA_TARGET):
-        - qkv: Q/K/V layers -> LRTT analog (36 layers)
-        - qkvo: Q/K/V and attention output layers -> LRTT analog (48 layers)
-        - ffn: FFN layers -> LRTT analog (24 layers)
-        - all: all encoder layers -> LRTT analog (72 layers)
+        - qkv: Q/K/V layers -> LR-TT analog (36 layers)
+        - qkvo: Q/K/V and attention output layers -> LR-TT analog (48 layers)
+        - ffn: FFN layers -> LR-TT analog (24 layers)
+        - all: all encoder layers -> LR-TT analog (72 layers)
 
-    LRTT layers have:
+    LR-TT layers have:
         - A/B tiles: TRAINABLE (pulsed updates)
         - C tile: pretrained weights, changed only by transfers
         - out_scaling: TRAINABLE with LEARN_OUT_SCALING (off by default)
@@ -765,11 +762,11 @@ def create_model():
 
     model = AutoModelForQuestionAnswering.from_pretrained(MODEL_NAME)
 
-    # Get LRTT target patterns
+    # Get LR-TT target patterns
     lrtt_patterns = get_lrtt_target_module_names(LORA_TARGET)
 
     def is_lrtt_target(layer_name):
-        """Check if layer should be converted to LRTT Analog."""
+        """Check if layer should be converted to LR-TT Analog."""
         # qa_outputs is always digital
         if "qa_outputs" in layer_name:
             return False
@@ -785,7 +782,7 @@ def create_model():
             return included and not any(p in layer_name for p in exclude)
         return any(p in layer_name for p in lrtt_patterns)
 
-    # Build exclude list: all layers that should NOT be converted to LRTT
+    # Build exclude list: all layers that should NOT be converted to LR-TT
     all_linear_names = list_linear_layers(model)
     exclude_modules = []
     for name in all_linear_names:
@@ -797,14 +794,14 @@ def create_model():
     exclude_modules.append("qa_outputs")
     exclude_modules = list(set(exclude_modules))  # Remove duplicates
 
-    # Step 1: Convert only LRTT target layers to LRTT Analog (skip if none mode)
+    # Step 1: Convert only LR-TT target layers to LR-TT Analog (skip if none mode)
     if LORA_TARGET == "none":
-        # none: no LRTT conversion (frozen analog layers may still follow in Step 1.5)
+        # none: no LR-TT conversion (frozen analog layers may still follow in Step 1.5)
         num_analog = 0
     else:
         lrtt_config = create_lrtt_config()
 
-        # Convert to analog with exclusions (only LRTT targets get converted).
+        # Convert to analog with exclusions (only LR-TT targets get converted).
         # Per-module IO bits: with LAYER_IO_BITS overrides, convert each bit-group in its
         # own pass (build-time bits; a post-conversion override does not propagate to tiles).
         if not _any_layer_io_override():
@@ -820,16 +817,16 @@ def create_model():
                 _cfg = _copy.deepcopy(lrtt_config)
                 _apply_quant_bits(_cfg, _gd, _ga)
                 _excl = [_n for _n in all_linear_names if _n not in _names]
-                model = convert_to_analog(model, _cfg, exclude_modules=_excl, inplace=True)  # inplace: model may already hold LRTT tiles (copy breaks ids + CUDA placement)
+                model = convert_to_analog(model, _cfg, exclude_modules=_excl, inplace=True)  # inplace: model may already hold LR-TT tiles (copy breaks ids + CUDA placement)
 
         # Count analog layers
         num_analog = count_analog_layers(model)
 
     # Step 1.5: Convert remaining encoder layers to frozen analog (if enabled)
     frozen_analog_count = 0
-    any_frozen_analog = (ENCODER_ANALOG and LORA_TARGET not in ("all", "allnobn")) or HEAD_ANALOG
+    any_frozen_analog = (ENCODER_ANALOG and LORA_TARGET != "all") or HEAD_ANALOG
     if any_frozen_analog:
-        # Collect existing tile IDs (LRTT sub-tiles) before frozen conversion
+        # Collect existing tile IDs (LR-TT sub-tiles) before frozen conversion
         existing_tile_ids = set()
         for m in model.modules():
             if isinstance(m, AnalogLinear):
@@ -839,16 +836,16 @@ def create_model():
         frozen_exclude = []
         if not HEAD_ANALOG:
             frozen_exclude.append("qa_outputs")
-        if not ENCODER_ANALOG or LORA_TARGET in ("all", "allnobn"):
+        if not ENCODER_ANALOG or LORA_TARGET == "all":
             for name in all_linear_names:
                 if "encoder" in name:
                     frozen_exclude.append(name)
         _lc = lrtt_config if LORA_TARGET != "none" else None
         if not _any_layer_io_override():
             frozen_config = create_frozen_analog_config(_lc)
-            # inplace=True keeps the LRTT tiles (and the ids collected above) as they are;
+            # inplace=True keeps the LR-TT tiles (and the ids collected above) as they are;
             # the default inplace=False deep-copies the model, which replaces the tile
-            # objects and rebuilds the LRTT inner tiles on the CPU.
+            # objects and rebuilds the LR-TT inner tiles on the CPU.
             model = convert_to_analog(model, frozen_config, exclude_modules=frozen_exclude,
                                       inplace=True)
         else:
@@ -862,19 +859,19 @@ def create_model():
             for (_gd, _ga), _names in _groups.items():
                 _cfg = create_frozen_analog_config(_lc, dac_bits=_gd, adc_bits=_ga)
                 _excl = [_n for _n in all_linear_names if _n not in _names]
-                model = convert_to_analog(model, _cfg, exclude_modules=_excl, inplace=True)  # inplace: model may already hold LRTT tiles (copy breaks ids + CUDA placement)
+                model = convert_to_analog(model, _cfg, exclude_modules=_excl, inplace=True)  # inplace: model may already hold LR-TT tiles (copy breaks ids + CUDA placement)
         frozen_analog_count = count_analog_layers(model) - num_analog
 
         # Hook frozen analog tile updates to no-op (prevent optimizer from modifying weights).
-        # AnalogSGD/Adam calls tile.update() on ALL analog tiles unconditionally;
-        # LRTT tiles are already hooked in lrtt_tile.py, but frozen analog tiles need this.
+        # AnalogSGD/Adam call tile.update() on every analog tile with stored inputs;
+        # LR-TT tiles are already hooked in lrtt_tile.py, the no-op keeps the frozen tiles fixed.
         def _frozen_noop_update(x_input, d_input, *args, **kwargs):
             return None
 
         # Bypass AnalogFunction.apply() for frozen tiles to avoid activation/gradient
         # saving overhead. AnalogFunction saves input 3x (autograd ctx, analog_input list,
         # analog_grad_output list) for weight updates that never happen on frozen tiles.
-        # This custom Function matches LRTT C tile behavior (direct tile call).
+        # This custom Function matches LR-TT C tile behavior (direct tile call).
         import types
         class _FrozenAnalogFwd(torch.autograd.Function):
             @staticmethod
@@ -905,7 +902,7 @@ def create_model():
 
         for mod_name, m in model.named_modules():
             if isinstance(m, AnalogLinear):
-                # LRTT layers are recognized by module name as well as by tile id, so they
+                # LR-TT layers are recognized by module name as well as by tile id, so they
                 # are never frozen, even if a conversion pass replaced the tile objects.
                 if is_lrtt_target(mod_name):
                     continue
@@ -917,7 +914,7 @@ def create_model():
                         tile.update = _frozen_noop_update
                         tile.forward = types.MethodType(_frozen_analog_forward, tile)
 
-        # Check at build time that no LRTT tile received the frozen no-op update.
+        # Check at build time that no LR-TT tile received the frozen no-op update.
         _locked_lrtt = 0
         for _mn, _mm in model.named_modules():
             if isinstance(_mm, AnalogLinear) and is_lrtt_target(_mn):
@@ -925,15 +922,15 @@ def create_model():
                     if getattr(_t.update, "__name__", "") == "_frozen_noop_update":
                         _locked_lrtt += 1
         assert _locked_lrtt == 0, (
-            f"{_locked_lrtt} LRTT tiles were frozen-hooked (update no-op). "
-            "This disables LRTT learning entirely; check convert_to_analog inplace/copy."
+            f"{_locked_lrtt} LR-TT tiles carry the frozen-tile update; "
+            "LR-TT tiles must stay trainable."
         )
 
     total_params = sum(p.numel() for p in model.parameters())
     trainable_before = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
     # Step 2: Set requires_grad
-    # - LRTT layers: A/B TRAINABLE; C tile bias and out scaling as set by lrtt_tile.py
+    # - LR-TT layers: A/B TRAINABLE; C tile bias and out scaling as set by lrtt_tile.py
     #   (train_c_bias, mapping_c.learn_out_scaling)
     # - qa_outputs: TRAINABLE if HEAD_LAYER=="train", else FROZEN
     # - LayerNorm: TRAINABLE
@@ -954,11 +951,11 @@ def create_model():
 
     num_params = count_parameters(model)
 
-    print(f"\nCreated BERT model (LRTT):")
+    print(f"\nCreated BERT model (LR-TT):")
     print(f"  Model: {MODEL_NAME}")
     print(f"  Total params: {total_params:,}, Trainable: {num_params:,}")
-    print(f"  LRTT Analog layers: {num_analog}")
-    print(f"  LRTT config: rank={LRTT_RANK}, transfer_every={TRANSFER_EVERY}, "
+    print(f"  LR-TT analog layers: {num_analog}")
+    print(f"  LR-TT config: rank={LRTT_RANK}, transfer_every={TRANSFER_EVERY}, "
           f"transfer_lr={TRANSFER_LR}, fast_lr={FAST_LR}, auto_scale={AUTO_SCALE_MODE}")
     print(f"  Reinit: mode={REINIT_MODE}, gain={REINIT_GAIN}")
     print(f"  LoRA target: {LORA_TARGET} -> {lrtt_patterns if lrtt_patterns else 'all encoder layers'}")
@@ -1291,10 +1288,10 @@ def resolve_diag_tiles(model, diag_tiles_cfg, lora_target_key):
     """Resolve DIAG_TILES config to ordered dict {short_name: (full_name, module)}.
 
     diag_tiles_cfg :
-        "first_last"           - first & last LRTT-converted tile (default)
-        "all"                  - every LRTT-converted tile
+        "first_last"           - first & last LR-TT-converted tile (default)
+        "all"                  - every LR-TT-converted tile
         {layer_idx: selector}  - per-layer selector, where selector is:
-            "match"            - inherit LORA_TARGET (this layer's LRTT modules)
+            "match"            - inherit LORA_TARGET (this layer's LR-TT modules)
             key from LORA_TARGET_MODULES - "qkvo"|"qkv"|"qonly"|"konly"|"vonly"|"ffn"|"dense"|"all"
             list of module name substrings - e.g. ["query", "key"]
 
@@ -1302,7 +1299,7 @@ def resolve_diag_tiles(model, diag_tiles_cfg, lora_target_key):
     """
     all_lrtt = [(n, m) for n, m in model.named_modules() if hasattr(m, 'controller')]
     if not all_lrtt:
-        raise RuntimeError("No LRTT tile found in model")
+        raise RuntimeError("No LR-TT tile found in model")
 
     if diag_tiles_cfg == "first_last":
         if len(all_lrtt) == 1:
@@ -1582,17 +1579,17 @@ def make_diagnostic_plots(log_data, output_path, tile_label="",
         c_ci = C_ci or [(i, i) for i in range(n_c)]
 
     fig, axes = plt.subplots(6, 2, figsize=(18, 34))
-    fig.suptitle(f"LRTT Diagnostic - {tile_label}" if tile_label else "LRTT Diagnostic",
+    fig.suptitle(f"LR-TT diagnostics - {tile_label}" if tile_label else "LR-TT diagnostics",
                  fontsize=14, y=1.01)
 
     def tl(ax):
         for ts in transfer_steps:
             ax.axvline(x=ts, color="red", alpha=0.3, linewidth=0.8)
 
-    A_mins = [r.get("A_min", r.get("A_eff_min", 0)) for r in log_data]
-    A_maxs = [r.get("A_max", r.get("A_eff_max", 0)) for r in log_data]
-    B_mins = [r.get("B_min", r.get("B_eff_min", 0)) for r in log_data]
-    B_maxs = [r.get("B_max", r.get("B_eff_max", 0)) for r in log_data]
+    A_mins = [r.get("A_min", 0) for r in log_data]
+    A_maxs = [r.get("A_max", 0) for r in log_data]
+    B_mins = [r.get("B_min", 0) for r in log_data]
+    B_maxs = [r.get("B_max", 0) for r in log_data]
     C_eff_mins = [r.get("C_eff_min", 0) for r in log_data]
     C_eff_maxs = [r.get("C_eff_max", 0) for r in log_data]
 
@@ -1635,7 +1632,7 @@ def make_diagnostic_plots(log_data, output_path, tile_label="",
     ax.legend(fontsize=6, ncol=2); ax.grid(True, alpha=0.3)
 
     # (1,1) Effective rank + sigma_1 (twin axis)
-    er_key = "erank_C_eff" if any(r.get("erank_C_eff") is not None for r in log_data) else "erank_C"
+    er_key = "erank_C_eff"
     er_steps = [r["step"] for r in log_data if r.get(er_key) is not None]
     erank_C = [r[er_key] for r in log_data if r.get(er_key) is not None]
     erd_steps = [r["step"] for r in log_data if r.get("erank_C_delta") is not None]
@@ -1645,7 +1642,7 @@ def make_diagnostic_plots(log_data, output_path, tile_label="",
         ax.plot(er_steps, erank_C, label="erank(C_eff)", color="green", alpha=0.8, linewidth=1.0, marker='.', markersize=3)
     if erd_steps:
         ax.plot(erd_steps, erank_C_delta, label="erank(C - C_init)", color="blue", alpha=0.8, linewidth=1.0, marker='.', markersize=3)
-    # sigma_1 overlay (twin axis); collapse signal
+    # sigma_1 overlay (twin axis)
     sg1_steps = [r["step"] for r in log_data if r.get("sigma1_C_eff") is not None]
     sg1_C   = [r["sigma1_C_eff"]   for r in log_data if r.get("sigma1_C_eff") is not None]
     sg1d_steps = [r["step"] for r in log_data if r.get("sigma1_C_delta") is not None]
@@ -1902,9 +1899,8 @@ def make_weight_dynamics_plots(log_data, output_path, tile_label=""):
     tl(ax); ax.set_xlabel("Step"); ax.set_ylabel("Loss")
     ax.set_title("Training loss"); ax.legend(fontsize=7); ax.grid(True, alpha=0.3)
 
-    # (3,1) reserved
-    axes[3, 1].text(0.5, 0.5, "(reserved)", transform=axes[3, 1].transAxes,
-                    ha="center", va="center", fontsize=10, color="gray")
+    # (3,1) unused
+    axes[3, 1].axis("off")
     axes[3, 1].set_xticks([]); axes[3, 1].set_yticks([])
 
     plt.tight_layout(rect=[0, 0, 1, 0.99])
@@ -1961,7 +1957,7 @@ def make_weight_hist_plots(log_data, output_path, tile_label=""):
 # =============================================================================
 
 def create_optimizer(model):
-    """Create optimizer. Uses Analog optimizers when model has analog tiles (LRTT or frozen analog)."""
+    """Create optimizer. Uses Analog optimizers when model has analog tiles (LR-TT or frozen analog)."""
     if LORA_TARGET == "none" and not ENCODER_ANALOG and not HEAD_ANALOG:
         # None mode (no analog tiles): use standard PyTorch optimizers
         if OPTIMIZER == "AnalogSGD":
@@ -1974,8 +1970,8 @@ def create_optimizer(model):
                 model.parameters(), lr=LEARNING_RATE, weight_decay=WEIGHT_DECAY
             )
     else:
-        # Analog optimizers: required for LRTT tiles and frozen analog tiles
-        # (AnalogSGD/Adam calls analog_ctx.reset() to prevent memory leak)
+        # Analog optimizers: required for LR-TT tiles and frozen analog tiles
+        # (AnalogSGD/Adam update the tiles and clear their stored inputs with analog_ctx.reset())
         if OPTIMIZER == "AnalogSGD":
             optimizer = AnalogSGD(
                 model.parameters(), lr=LEARNING_RATE,
@@ -2008,7 +2004,7 @@ def get_linear_schedule_with_min_lr(optimizer, num_warmup_steps, num_training_st
 # =============================================================================
 
 def main():
-    """Train BERT with LRTT on SQuAD."""
+    """Train BERT with LR-TT on SQuAD."""
     os.makedirs(RESULTS, exist_ok=True)
     manual_seed(SEED)
     set_seed(SEED)
@@ -2240,7 +2236,7 @@ def main():
                     _orig_transfer(method=method)
                     return
 
-                # Capture A weights before transfer (will be reinit'd after)
+                # Capture A before the transfer
                 with torch.no_grad():
                     gc_dict['_A_pre_transfer'] = diag_tile.tile_a.get_weights()[0].clone().detach()
 

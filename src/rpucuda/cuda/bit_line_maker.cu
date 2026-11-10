@@ -1972,7 +1972,7 @@ void BitLineMaker<T>::makeCounts(
   current_m_batch_ = m_batch;
   current_out_trans_ = out_trans;
   current_ublm_ = up.update_bl_management;
-  // Include use_manual_scaling in update_management to ensure proper buffer initialization
+  // use_manual_scaling also takes the update-management path (per-sample buffers)
   current_um_ = up.update_management || up.use_manual_scaling;
   current_lr_ = lr; // save for rpu device if needed
   current_d_sparsity_ = up.d_sparsity;
@@ -2027,9 +2027,9 @@ void BitLineMaker<T>::makeCounts(
     }
     if (um_if) {
       if (up.use_manual_scaling && !up.update_management && !up.update_bl_management) {
-        // Manual scaling mode: run compute to initialize buffers, then
-        // overwrite with neutral values so pulse probabilities depend
-        // only on manual_x/d_scaling, not on lr or input magnitudes.
+        // Manual scaling: compute the per-sample buffers, then set the scales to 1
+        // and the pulse counts to BL, so that the probability scales are manual_x_scaling
+        // and manual_d_scaling, independent of lr and of the input and error maxima.
         umh_->computeKandScaleValues(
             x_in, d_in, weight_granularity, lr, true, true, m_batch, x_trans, d_trans,
             current_BL_, up.um_reg_scale, up.um_grad_scale);
@@ -2187,7 +2187,6 @@ void BitLineMaker<T>::makeCounts(
           dev_d_counts_->getData(), m_batch, current_BL_, current_ublm_);
     }
 
-    // TODO: check this debug code
     // DEBUG_CALL(context_->synchronizeDevice(); CudaArray<T> dev_x(context_, x_size_);
     //            CudaArray<T> dev_d(context_, d_size_);
     //            RPU::math::copyWithIterator(context_, dev_x.getData(), x_in, x_size_);

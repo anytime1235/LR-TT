@@ -6,19 +6,19 @@
 # ============================================================================
 # Settings shared by the Tiki-Taka (ttv1) launchers; sourced, not run.
 #
-# Sourced by run_allanalog_flr.sh, run_all_flr.sh, run_auxbit_sweep.sh,
-# run_auxbit10_anchor87.sh, run_6t1c_af1.sh, run_6t1c_full.sh and
+# Sourced by run_allanalog_flr.sh, run_all_flr.sh, run_auxbit_10.sh,
+# run_auxbit_12_14.sh, run_6t1c_af1.sh, run_6t1c_full.sh and
 # run_af_noise_tuned_sweep.sh. They all start from TTV1_COMMON; a launcher
-# that needs other search bands or another anchor passes its own.
+# that needs other search bands or another starting point passes its own.
 #
 # Learning rates of ttv1
-#   The auxiliary (A) tile uses fast_lr as its pulse-count learning rate in
+#   The auxiliary tile uses fast_lr as its pulse-count learning rate in
 #   place of the optimizer learning rate whenever fast_lr > 0 (the aihwkit
 #   default is 1.0), and with --scale-transfer-lr false the transfer uses the
 #   constant transfer_lr. The ttv1 studies therefore search fast_lr and pin
 #   analog_lr to a single value ('--alr-range X X'); analog_lr stays > 0,
-#   because lr 0.0 marks a frozen tile in the optimizer. For single_rpu (one
-#   tile, no TransferCompound) analog_lr is the pulse-count learning rate.
+#   because lr 0.0 marks a frozen tile in the optimizer. For single_rpu (weight
+#   tiles only, no TransferCompound) analog_lr is the pulse-count learning rate.
 #
 # Schedule
 #   warmup_ratio 0.039566: linear warm-up over int(9225 * 0.039566) = 364 of
@@ -27,11 +27,12 @@
 #   LayerNorm parameters.
 #
 # Substrate and IO (TTV1_COMMON)
-#   All 72 encoder linear layers on analog tiles (--target-layers
-#   all_train_*): one group trains, the other stays on its analog tiles with
-#   lr 0.0. 8-bit DAC/ADC and out_noise 0.04 on the forward, backward and
-#   transfer-read paths, out_bound 12.0, AbsMax noise management and
-#   Iterative bound management (aihwkit applies bound management in the
+#   All 72 encoder linear layers on analog tiles. With --target-layers
+#   all_train_* (passed by the launcher) one group trains and the other stays
+#   on its analog tiles with lr 0.0; run_all_flr.sh trains all of them
+#   (--target-layers all). 8-bit DAC/ADC and out_noise 0.04 on the forward,
+#   backward and transfer-read paths, out_bound 12.0, AbsMax noise management
+#   and Iterative bound management (aihwkit applies bound management in the
 #   forward pass only and runs the transfer read without noise management and
 #   bound management). ConstantStep devices without device-to-device variation.
 #   5 epochs, patience 2, batch 48, seed 42.
@@ -42,16 +43,16 @@ WARMUP_RATIO=0.039566
 MIN_LR_RATE=0.0
 
 # --- search bands ----------------------------------------------------------
-# Used by TTV1_SEARCH (run_allanalog_flr.sh: ttv1_flr_qkvo, ttv1_flr_ffn) and
-# by the 6-bit study of run_auxbit_sweep.sh; run_auxbit_sweep.sh sets its own
-# fast_lr and transfer_lr bands for 12 and 14 bit.
+# Used by TTV1_SEARCH (run_allanalog_flr.sh: ttv1_flr_qkvo, ttv1_flr_ffn);
+# run_auxbit_12_14.sh also uses CLR_RANGE and TE_CHOICES, with its own fast_lr,
+# transfer_lr and w_max_fast bands.
 CLR_RANGE="0.001 0.008"
 TLR_RANGE="0.005 0.5"
 TE_CHOICES="1,2,3,6"
 FLR_RANGE="0.001 10.0"
 
 # --- anchor: trial 0 of the studies of run_allanalog_flr.sh and
-# run_auxbit_sweep.sh
+# run_auxbit_12_14.sh
 ANCHOR_ALR=0.011861648510064505     # pinned, inert for ttv1
 ANCHOR_CLR=0.0027785544526136414
 ANCHOR_TLR=0.017138245546095852

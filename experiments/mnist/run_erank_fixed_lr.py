@@ -68,10 +68,10 @@ def load_data(data_dir):
     train_loader = DataLoader(
         datasets.MNIST(data_dir, download=True, train=True, transform=transform),
         batch_size=BATCH_SIZE, shuffle=True, num_workers=4, pin_memory=True)
-    val_loader = DataLoader(
+    test_loader = DataLoader(
         datasets.MNIST(data_dir, download=True, train=False, transform=transform),
         batch_size=BATCH_SIZE, shuffle=False, num_workers=2, pin_memory=True)
-    return train_loader, val_loader
+    return train_loader, test_loader
 
 
 def create_model(rank, te, tlr, reinit_mode):
@@ -90,8 +90,8 @@ def create_model(rank, te, tlr, reinit_mode):
         mult_noise=False, mean_bound_reference=True,
         dw_min_std=0.0, dw_min_dtod=0.0,
         w_max_dtod=0.0, w_min_dtod=0.0, write_noise_std=0.0)
-    # Transfer every te mini-batches with the constant transfer rate tlr; core
-    # weight scaling omega 0.6 (README.md, "Common training setting")
+    # Transfer every te mini-batches with the constant transfer rate tlr;
+    # core weight scaling omega 0.6
     device_config = PythonLRTTDevice(
         rank=rank, transfer_every=te, units_in_mbatch=True,
         lora_alpha=1.0, reinit_gain=1.0,
@@ -100,7 +100,6 @@ def create_model(rank, te, tlr, reinit_mode):
         unit_cell_devices=[ab_device, ab_device, c_device])
     device_config.transfer_lr = tlr
     device_config.forward_inject = False
-    device_config.update_mode = "lora"
     device_config.transfer_mode = "off"
     rpu_config = PythonLRTTRPUConfig(device=device_config)
     rpu_config.forward.out_noise = 0.0
@@ -140,12 +139,12 @@ def main():
     output_dir = Path(args.results_dir) / f"erank_fixed_lr_{reinit_mode}"
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    train_loader, val_loader = load_data(args.data_dir)
+    train_loader, test_loader = load_data(args.data_dir)
 
     csv_path = output_dir / "erank_C.csv"
     csv_f = open(csv_path, 'w', newline='')
     csv_w = csv.writer(csv_f)
-    csv_w.writerow(['mode', 'rank', 'te', 'epoch', 'erank_dC', 'val_acc', 'num_transfers'])
+    csv_w.writerow(['mode', 'rank', 'te', 'epoch', 'erank_dC', 'test_acc', 'num_transfers'])
 
     total = len(ranks) * len(tes)
     run_idx = 0
@@ -195,12 +194,12 @@ def main():
                 model.eval()
                 correct = total_cnt = 0
                 with torch.no_grad():
-                    for data, target in val_loader:
+                    for data, target in test_loader:
                         data = data.to(DEVICE, non_blocking=True).view(data.shape[0], -1)
                         target = target.to(DEVICE, non_blocking=True)
                         correct += model(data).argmax(1).eq(target).sum().item()
                         total_cnt += target.size(0)
-                val_acc = 100.0 * correct / total_cnt
+                test_acc = 100.0 * correct / total_cnt
                 scheduler.step()
 
                 for name, tile in get_lrtt_tiles(model).items():
@@ -209,18 +208,18 @@ def main():
                     er = compute_erank(dC)
                     nt = tile.controller.num_transfers
 
-                csv_w.writerow([reinit_mode, rank, te, epoch, f'{er:.6f}', f'{val_acc:.2f}', nt])
+                csv_w.writerow([reinit_mode, rank, te, epoch, f'{er:.6f}', f'{test_acc:.2f}', nt])
 
                 if epoch % 5 == 0 or epoch == 1:
-                    print(f"  Epoch {epoch:2d}: acc={val_acc:.2f}%, erank={er:.1f}, transfers={nt}")
+                    print(f"  Epoch {epoch:2d}: acc={test_acc:.2f}%, erank={er:.1f}, transfers={nt}")
 
             wall = time.time() - t0
             csv_f.flush()
-            print(f"  FINAL: acc={val_acc:.2f}%, erank={er:.1f}, transfers={nt}, wall={wall:.0f}s")
+            print(f"  FINAL: acc={test_acc:.2f}%, erank={er:.1f}, transfers={nt}, wall={wall:.0f}s")
             all_results.append({
                 'rank': rank, 'te': te, 'lr': LR, 'tlr': tlr,
                 'mode': reinit_mode,
-                'final_acc': val_acc, 'final_erank': er,
+                'final_acc': test_acc, 'final_erank': er,
                 'num_transfers': nt, 'wall_time_sec': wall})
 
             with open(output_dir / "summary.json", 'w') as f:

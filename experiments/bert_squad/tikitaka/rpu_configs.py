@@ -14,7 +14,8 @@ IO paths (forward, backward, device.transfer_forward) are configured by
 `_apply_io_config`:
   - io_bits=0/None -> all paths perfect (no quantization, no noise)
   - io_bits=N      -> the same IO applied to all three paths, transfer read
-                      included (aihwkit models the A->C read as an analog MVM)
+                      included (aihwkit models the auxiliary-to-core read as an
+                      analog MVM)
 
 Methods:
   1. single_rpu  - SingleRPUConfig with pulsed update
@@ -100,17 +101,17 @@ def make_linear_step_device(dw_min=None, count_pulses=False,
     Two modes:
       1. Ratio mode (default): gamma = base * ratio  (6T1C base values)
       2. Absolute mode: if abs_gamma_up/abs_gamma_down are set, use them directly
-         (overrides ratio-based scaling). For ECRAM/other device presets.
+         (overrides ratio-based scaling).
 
     Args:
         dw_min: Weight update step size. Defaults to 14-bit.
         count_pulses: Enable hardware pulse counters.
         gamma_up: 6T1C baseline gamma_up (-0.1678).
         gamma_down: 6T1C baseline gamma_down (0.1410).
-        gamma_up_ratio: Scale factor for gamma_up (1.0 = 6T1C measured).
-        gamma_down_ratio: Scale factor for gamma_down (1.0 = 6T1C measured).
+        gamma_up_ratio: Scale factor for gamma_up (1.0 = 6T1C-calibrated).
+        gamma_down_ratio: Scale factor for gamma_down (1.0 = 6T1C-calibrated).
         noise_ratio: Scale factor for all noise params (0.0 = noise-free,
-                     1.0 = 6T1C measured).
+                     1.0 = 6T1C-calibrated).
         abs_gamma_up: Absolute gamma_up value (overrides ratio mode).
         abs_gamma_down: Absolute gamma_down value (overrides ratio mode).
         dw_min_std_override: If not None, override dw_min_std (ignoring noise_ratio scaling).
@@ -258,7 +259,7 @@ def _apply_io_config(config, io_bits=None, noise_management="abs_max", out_noise
       - bound_management = ITERATIVE
       - noise_management = as specified
 
-    The A->C transfer read is an analog MVM (Gokmen & Haensch 2020), and
+    The auxiliary-to-core transfer read is an analog MVM (Gokmen & Haensch 2020), and
     aihwkit models it as such: `TransferCompound.transfer_forward` defaults to
     a non-perfect `IOParameters`, and the built-in TikiTaka presets give it the
     same quantization and noise as forward/backward. It is configured here with
@@ -405,7 +406,7 @@ def build_ttv1_config(gamma=0.0, dw_min=None, dw_min_slow=None,
         units_in_mbatch: True=mini-batch units, False=mat-vec units.
         fast_lr: Pulse-count learning rate of the fast (auxiliary) tile; when
             > 0 it replaces the optimizer learning rate for the fast-tile update.
-        transfer_lr: Learning rate for the A->C transfer write.
+        transfer_lr: Learning rate of the auxiliary-to-core transfer write.
         scale_transfer_lr: If True, scale transfer_lr by current analog LR.
         n_reads_per_transfer: Columns transferred per event.
         with_reset_prob: Prob of resetting fast tile columns after transfer.
@@ -413,7 +414,8 @@ def build_ttv1_config(gamma=0.0, dw_min=None, dw_min_slow=None,
         transfer_bl: Transfer write pulse train length (config.device.transfer_update.desired_bl).
         count_pulses: Enable hardware pulse counters.
         fast_pulse_type: Override PulseType for fast-tile SGD update (config.update.pulse_type).
-        transfer_pulse_type: Override PulseType for the A->C transfer write (config.device.transfer_update.pulse_type).
+        transfer_pulse_type: Override PulseType for the auxiliary-to-core transfer write
+            (config.device.transfer_update.pulse_type).
         io_bits: DAC/ADC bit precision (None or 0 = perfect).
     """
     # --- Fast tile device ---
@@ -479,7 +481,7 @@ def build_ttv1_config(gamma=0.0, dw_min=None, dw_min_slow=None,
     elif dw_min_slow is not None:
         config.device.unit_cell_devices[1].dw_min = dw_min_slow
 
-    # Set different w_max for fast tile (A tile)
+    # Set a different w_max for the auxiliary (fast) tile
     # Fast tile starts at 0, no pretrained weights -> can use smaller range
     # This reduces dw_min_fast = 2*w_max_fast/2^n, increasing mu
     if w_max_fast is not None:

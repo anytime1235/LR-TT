@@ -4,14 +4,14 @@ This repository is based on the IBM Analog Hardware Acceleration Kit (aihwkit)
 version 1.0.0, git commit `e1037c2a` of <https://github.com/IBM/aihwkit>. The
 lists below name every file that was added, modified, removed or renamed
 relative to that commit. All other files under `src/`, `tests/` and `cmake/`,
-and `Makefile`, `pyproject.toml`, `setup.cfg`, `requirements.txt` and
+and `pyproject.toml`, `setup.cfg`, `requirements.txt` and
 `requirements-dev.txt`, are unchanged.
 
 ## Added
 
 | File | Content |
 |---|---|
-| `src/aihwkit/simulator/configs/lrtt_python.py` | `PythonLRTTDevice`: parameters of an LR-TT block (rank, transfer period, rate and method, reinitialization, forward injection, devices of the `A`, `B` and `C` tiles) |
+| `src/aihwkit/simulator/configs/lrtt_python.py` | `PythonLRTTDevice`: parameters of an LR-TT block (rank, transfer interval, rate and method, reinitialization, forward injection, devices of the `A`, `B` and `C` tiles) |
 | `src/aihwkit/simulator/configs/lrtt_rpu_config.py` | `PythonLRTTRPUConfig` based on `SingleRPUConfig`, exported by `aihwkit.simulator.configs` and used by the BERT-base scripts |
 | `src/aihwkit/simulator/configs/lrtt_config.py` | `PythonLRTTRPUConfig` based on `IOManagedRPUConfig`, used by the MNIST and regression scripts, and configuration helpers (`lrtt_idealized_config()` and others) |
 | `src/aihwkit/simulator/tiles/lrtt_tile.py` | `LRTTSimulatorTile`: simulator tile built from the `A`, `B` and `C` analog tiles |
@@ -26,24 +26,27 @@ and `Makefile`, `pyproject.toml`, `setup.cfg`, `requirements.txt` and
 
 The C++/CUDA and Python changes add three fields to the pulsed-update
 parameters: `use_manual_scaling`, `manual_x_scaling` and `manual_d_scaling`.
-With `use_manual_scaling=True` an update uses the bit length `desired_BL` and
-the fixed pulse-probability scales `manual_x_scaling` (input `x`) and
-`manual_d_scaling` (error `d`) instead of scales derived from the learning
-rate and the input and error magnitudes. The default (`False`) keeps the
-behaviour of aihwkit.
+With `use_manual_scaling=True`, and `update_management` and
+`update_bl_management` set to `False`, an update uses the bit length
+`desired_BL` and the fixed pulse-probability scales `manual_x_scaling` (input
+`x`) and `manual_d_scaling` (error `d`) instead of scales derived from the
+learning rate and the input and error magnitudes. The default (`False`) keeps
+the behavior of aihwkit.
 
 | File | Change |
 |---|---|
 | `src/rpucuda/rpu_pulsed_meta_parameter.h`, `src/rpucuda/rpu_pulsed_meta_parameter.cpp` | the three fields; fixed bit length and scales in `performUpdateManagement()` |
 | `src/rpucuda/dense_bit_line_maker.cpp`, `src/rpucuda/sparse_bit_line_maker.cpp` | the update-management path is also taken when `use_manual_scaling` is set |
-| `src/rpucuda/cuda/bit_line_maker.cu` | CUDA path: update-management buffers enabled, fixed scales from `performUpdateManagement()`, neutral per-sample scale and pulse-count values |
+| `src/rpucuda/cuda/bit_line_maker.cu` | CUDA path: update-management buffers enabled, fixed scales from `performUpdateManagement()`, neutral per-sample scale and pulse-count values when `update_management` and `update_bl_management` are off |
 | `src/rpucuda/cuda/update_management_helper.h`, `src/rpucuda/cuda/update_management_helper.cu` | `setNeutralValues()`: per-sample scales set to 1 and pulse counts to the bit length |
 | `src/aihwkit/simulator/rpu_base_src/rpu_base_devices.cpp` | Python bindings of the three fields |
 | `src/aihwkit/simulator/parameters/training.py` | the three fields in `UpdateParameters` |
-| `src/aihwkit/simulator/configs/__init__.py` | exports `PythonLRTTDevice`, `PythonLRTTRPUConfig` and the configuration helpers of `lrtt_config.py` |
+| `src/aihwkit/simulator/configs/__init__.py` | exports `PythonLRTTDevice`, `PythonLRTTRPUConfig` and the configuration helpers `lrtt_idealized_config()`, `lrtt_constant_step_config()`, `lrtt_lora_style_config()`, `lrtt_mixed_precision_config()`, `lrtt_inference_config()` and `lrtt_config_from_attributes()` of `lrtt_config.py` |
 | `CMakeLists.txt` | compute capability 9.0 added to the default `RPU_CUDA_ARCHITECTURES` |
-| `setup.py` | package description, URL and authors; `paper` extra |
+| `setup.py` | package description, URL, authors, Python and operating-system requirements; `paper` extra |
 | `MANIFEST.in` | `LICENSE`, `NOTICE.md`, `CITATION.cff` and `CHANGES_FROM_AIHWKIT.md` included |
+| `Makefile` | targets of the removed `docs/`, `.black` and `.clang-format` (`doc`, `clean-doc`, `black`, `clang-format`) dropped; `pycodestyle` checks `src/` and `tests/` |
+| `tests/README.md` | instructions for this repository |
 | `.gitignore`, `README.md` | rewritten for this repository |
 
 ## Removed

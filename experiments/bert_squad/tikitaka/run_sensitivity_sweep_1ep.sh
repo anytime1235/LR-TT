@@ -4,11 +4,9 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 #
-# I/O-precision probe (Fig. 5d), one epoch per run: FFN1 at 7 bit, FFN2 at
-# 5-7 bit and O at 4-7 bit, all other sublayer groups at 8 bit. The FFN1 5- and
-# 6-bit bars of Fig. 5d are the epoch-1 evaluations of the 4-epoch runs of
-# run_sensitivity_sweep.sh.
-# Settings shared by the probe launchers (see README.md): ideal device (FP32
+# I/O-precision probe, one epoch per run: FFN1 at 7 bit, FFN2 at
+# 5-7 bit and O at 4-7 bit, all other sublayer groups at 8 bit.
+# Settings shared by the probe launchers: ideal device (FP32
 # weight update), all 72 encoder linear layers analog, IO 8 bit with AbsMax
 # noise management and no output noise; --per-layer-bits sets the forward and
 # backward DAC/ADC resolution of the probed group in all 12 layers.
@@ -29,7 +27,7 @@ COMMON="--method ideal --target-layers all --noise-management abs_max \
 mkdir -p "$OUT_BASE"
 
 echo "============================================"
-echo "Sensitivity Sweep (1ep): FFN1(7), FFN2(5,6,7), O(4,5,6,7)"
+echo "I/O-precision probe (1ep): FFN1(7), FFN2(5,6,7), O(4,5,6,7)"
 echo "Started: $(date)"
 echo "============================================"
 
@@ -79,5 +77,5 @@ for BITS_VAL in 4 5 6 7; do
 done
 
 echo "============================================"
-echo "[$(date +%H:%M)] All 1ep sensitivity sweep runs completed"
+echo "[$(date +%H:%M)] All runs completed"
 echo "============================================"

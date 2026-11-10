@@ -6,10 +6,10 @@
 """backward_diagnostics.py: backward-DAC diagnostics of BERT-base on SQuAD v1.1
 
 Captures the backward gradients of the Q/K/V/O/FFN1/FFN2 analog layers
-(DAC 7 bit, ADC 9 bit; learning rate 0) and writes Figure A, the per-layer
-QZR/ODR root cause of the 6 sublayers (2x3 panels). Its summary CSV
-(metrics_paper_A_rootcause_summary.csv) holds the QZR and ODR values of
-Fig. 5a and 5b, drawn by plot_qzr_odr_maps.py.
+(DAC 7 bit and ADC 9 bit by default, --dac-bits/--adc-bits; learning rate 0)
+and writes an overview figure of the per-layer QZR/ODR analysis of the 6
+sublayers (2x3 panels). Its summary CSV (qzr_odr_summary.csv) holds the QZR
+and ODR values that plot_qzr_odr_maps.py draws as heat maps.
 
 Details:
   - zero_thresh = inp_res = 1/(2^b-2): elements with |dy|/absmax below it
@@ -48,13 +48,17 @@ from datasets import load_dataset
 # CLI
 # =============================================================================
 
-parser = argparse.ArgumentParser(description="Backward-DAC diagnostics of BERT-base at DAC 7 / ADC 9 bit (Figure A: QZR/ODR of Fig. 5a and 5b)")
+parser = argparse.ArgumentParser(description="Backward-DAC diagnostics of BERT-base (QZR/ODR per layer and sublayer)")
 parser.add_argument("--n-step",       type=int, default=200,
                     help="diagnostic steps (default: 200)")
 parser.add_argument("--batch-size",   type=int, default=8)
 parser.add_argument("--out-dir",      type=str, default="./results/backward_diagnostics")
-parser.add_argument("--run-tag",      type=str, default="v3",
-                    help="label written to the run_tag column of the CSVs (default: v3)")
+parser.add_argument("--run-tag",      type=str, default="",
+                    help="label written to the run_tag column of the CSVs (default: none)")
+parser.add_argument("--dac-bits",     type=int, default=7,
+                    help="DAC resolution of the analog layers in bits (default: 7)")
+parser.add_argument("--adc-bits",     type=int, default=9,
+                    help="ADC resolution of the analog layers in bits (default: 9)")
 args = parser.parse_args()
 
 # =============================================================================
@@ -71,17 +75,17 @@ MAX_SEQ_LENGTH = 384
 DOC_STRIDE     = 128
 SEED           = 42
 INP_BOUND      = 1.0
-# DAC 7 / ADC 9 bits (inp_res = 1/126, out_res = 1/510)
-DAC_BITS       = 7
-ADC_BITS       = 9
+# I/O resolution res = 1/(2^bits - 2) (default DAC 7 bit: inp_res = 1/126; ADC 9 bit: out_res = 1/510)
+DAC_BITS       = args.dac_bits
+ADC_BITS       = args.adc_bits
 N_LAYERS       = 12
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # Output files
-CSV_A_SUMMARY = os.path.join(OUT_DIR, "metrics_paper_A_rootcause_summary.csv")
-CSV_A_STEPS   = os.path.join(OUT_DIR, "metrics_paper_A_rootcause_steps.csv")
-FIG_A = os.path.join(OUT_DIR, "fig_paper_A_rootcause_qkvo_ffn.png")
+CSV_A_SUMMARY = os.path.join(OUT_DIR, "qzr_odr_summary.csv")
+CSV_A_STEPS   = os.path.join(OUT_DIR, "qzr_odr_steps.csv")
+FIG_A = os.path.join(OUT_DIR, "qzr_odr_overview.png")
 
 print(f"[Config] Device={DEVICE}, N_STEP={N_STEP}, "
       f"BATCH={BATCH_SIZE}, RUN_TAG={RUN_TAG}")
@@ -530,11 +534,10 @@ class LayerStats:
         return np.concatenate(self._ratio_reservoir) if self._ratio_reservoir else np.array([])
 
     def summary(self, label: str = "baseline", dac_bits: int = DAC_BITS,
-                adc_bits: int = ADC_BITS, figure_id: str = "",
+                adc_bits: int = ADC_BITS,
                 run_tag: str = "", sto_round: bool = False) -> dict:
         def _m(lst): return float(np.mean(lst)) if lst else float("nan")
         return {
-            "figure_id":        figure_id,
             "run_tag":          run_tag,
             "layer_name":       self.name,
             "layer_idx":        self.layer_idx,
@@ -569,7 +572,7 @@ class LayerStats:
         }
 
     def step_records(self, label: str = "baseline", dac_bits: int = DAC_BITS,
-                     adc_bits: int = ADC_BITS, figure_id: str = "",
+                     adc_bits: int = ADC_BITS,
                      run_tag: str = "", sto_round: bool = False) -> list:
         """Per-step records for steps CSV."""
         n = len(self.cosine_steps)
@@ -578,7 +581,6 @@ class LayerStats:
             def _g(lst, idx, default=float("nan")):
                 return lst[idx] if idx < len(lst) else default
             rec = {
-                "figure_id":        figure_id,
                 "run_tag":          run_tag,
                 "layer_name":       self.name,
                 "layer_idx":        self.layer_idx,
@@ -727,13 +729,13 @@ def run_diagnostic(model, loader, n_step: int, desc: str = "Diag"):
 
 
 # =============================================================================
-# Root Cause Analytics (for Figure A)
+# QZR/ODR analysis (summary and overview figure)
 # =============================================================================
 
-def compute_rootcause(stats_dict: dict, dac_bits: int = DAC_BITS,
-                      adc_bits: int = ADC_BITS, figure_id: str = "A",
-                      run_tag: str = ""):
-    """Run consistency checks and compute auto-diagnosis verdict."""
+def compute_qzr_odr(stats_dict: dict, dac_bits: int = DAC_BITS,
+                    adc_bits: int = ADC_BITS,
+                    run_tag: str = ""):
+    """Run consistency checks, build the per-layer summary and classify the K/V zero pattern."""
     zero_thresh = 1.0 / (2**dac_bits - 2)
 
     # Consistency check
@@ -746,7 +748,7 @@ def compute_rootcause(stats_dict: dict, dac_bits: int = DAC_BITS,
                   f"QZR_nz={qzr_nz:.3f}>0.5 but ODR_p50={np.median(odr):.1f}<{thresh:.1f}")
 
     rows = [s.summary("baseline", dac_bits=dac_bits, adc_bits=adc_bits,
-                       figure_id=figure_id, run_tag=run_tag)
+                       run_tag=run_tag)
             for s in stats_dict.values()]
     df   = (pd.DataFrame(rows)
               .sort_values(["layer_idx", "sublayer"])
@@ -761,7 +763,7 @@ def compute_rootcause(stats_dict: dict, dac_bits: int = DAC_BITS,
     cos_kv    = kv["cosine_sim"].mean()
     r50_kv    = kv["ratio_q50"].mean()
 
-    print(f"\n[Root Cause] zero_thresh={zero_thresh:.6f} (1/{2**dac_bits-2})")
+    print(f"\n[QZR/ODR] zero_thresh={zero_thresh:.6f} (1/{2**dac_bits-2})")
     print(f"  K/V  EZR={ezr_kv:.4f}, QZR_nz={qzr_nz_kv:.4f}, cosine={cos_kv:.4f}, "
           f"ratio_q50={r50_kv:.6f}")
     print(f"  Q/O  EZR={qo['EZR'].mean():.4f}, QZR_nz={qo['QZR_nonzero'].mean():.4f}")
@@ -776,20 +778,20 @@ def compute_rootcause(stats_dict: dict, dac_bits: int = DAC_BITS,
     elif structural:
         verdict = "structural exact-zero dominated (mask / attention sparsity)"
     elif bulk_tiny:
-        verdict = "bulk tiny / outlier-dominant (scale issue)"
+        verdict = "bulk tiny / outlier-dominant (absmax scaling)"
     else:
         verdict = (f"atypical: EZR={ezr_kv:.2%}, QZR_nz={qzr_nz_kv:.2%} "
                    f"ratio_q50={r50_kv:.6f}")
-    print(f"  [verdict] K/V: {verdict}")
+    print(f"  [QZR/ODR] K/V: {verdict}")
     return df, verdict
 
 
 # =============================================================================
-# Figure A - QKVO+FFN Root Cause (2x3, 6 sublayers)
+# Overview figure - QKVO+FFN QZR/ODR (2x3, 6 sublayers)
 # =============================================================================
 
-def figure_A(df: pd.DataFrame, verdict: str, stats_dict: dict,
-             dac_bits: int = DAC_BITS, n_step: int = N_STEP):
+def figure_overview(df: pd.DataFrame, verdict: str, stats_dict: dict,
+                    dac_bits: int = DAC_BITS, n_step: int = N_STEP):
     zero_thresh = 1.0 / (2**dac_bits - 2)
 
     def to_mat(col):
@@ -807,7 +809,7 @@ def figure_A(df: pd.DataFrame, verdict: str, stats_dict: dict,
 
     fig, axes = plt.subplots(2, 3, figsize=(22, 13))
     fig.suptitle(
-        f"Figure A - QKVO+FFN Backward Root Cause Diagnosis "
+        f"QKVO+FFN backward QZR/ODR diagnostics "
         f"(BERT-base, {n_step} steps x batch {BATCH_SIZE})\n"
         f"DAC={dac_bits}-bit, zero_thresh=1/{2**dac_bits-2}={zero_thresh:.5f}, "
         f"6 sublayers (QKVO+FFN1+FFN2)",
@@ -889,13 +891,13 @@ def figure_A(df: pd.DataFrame, verdict: str, stats_dict: dict,
     ax.legend(fontsize=7); ax.grid(True, alpha=0.3)
     ax.set_xscale("log")
 
-    # [1,2] Text panel: auto-diagnosis summary
+    # [1,2] Text panel: summary
     ax = axes[1, 2]
     ax.axis("off")
     kv  = df[df["sublayer"].isin(["K", "V"])]
     ffn = df[df["sublayer"].isin(["FFN1", "FFN2"])]
     lines = [
-        "Auto-Diagnosis Summary",
+        "Summary",
         "=" * 34,
         f"DAC bits:     {dac_bits}",
         f"inp_res:      1/{2**dac_bits-2} = {zero_thresh:.6f}",
@@ -918,7 +920,7 @@ def figure_A(df: pd.DataFrame, verdict: str, stats_dict: dict,
             f"FFN l2_ret:   {ffn['l2_retention'].mean():.4f}",
             "",
         ]
-    lines.append("Verdict (K/V):")
+    lines.append("K/V zero pattern:")
     # word-wrap verdict
     words, line, wrapped = verdict.split(" "), "", []
     for w in words:
@@ -932,12 +934,12 @@ def figure_A(df: pd.DataFrame, verdict: str, stats_dict: dict,
     ax.text(0.05, 0.95, "\n".join(lines), transform=ax.transAxes,
             va="top", ha="left", fontsize=8, family="monospace",
             bbox=dict(boxstyle="round", facecolor="wheat", alpha=0.4))
-    ax.set_title("(f) Diagnosis Panel", fontsize=9)
+    ax.set_title("(f) Summary", fontsize=9)
 
     plt.tight_layout()
     fig.savefig(FIG_A, dpi=200, bbox_inches="tight")
     plt.close(fig)
-    print(f"  Figure A -> {FIG_A}")
+    print(f"  Overview figure -> {FIG_A}")
 
 
 # =============================================================================
@@ -957,17 +959,17 @@ def main():
     loader     = load_data(tokenizer, n_step=N_STEP, batch_size=BATCH_SIZE)
 
     # ------------------------------------------------------------------ #
-    # [2] Diagnostic run (DAC 7 / ADC 9 bit)                             #
+    # [2] Diagnostic run                                                 #
     # ------------------------------------------------------------------ #
-    print(f"\n[2/4] Baseline 7-bit, {N_STEP} steps ...")
-    inp_res_7  = 1.0 / (2**DAC_BITS - 2)   # 1/126
+    print(f"\n[2/4] Diagnostic run (DAC {DAC_BITS} / ADC {ADC_BITS} bit), {N_STEP} steps ...")
+    inp_res    = 1.0 / (2**DAC_BITS - 2)   # 1/126 at DAC 7 bit
     mask_buf_a = MaskBuffer()
     model_a    = create_model(nm_thres=0.0, sto_round=False,
                               dac_bits=DAC_BITS, adc_bits=ADC_BITS)
     mask_buf_a.register(model_a)
     stats_baseline, handles_a = register_hooks(model_a, mask_buf_a,
-                                               inp_res=inp_res_7)
-    run_diagnostic(model_a, loader, n_step=N_STEP, desc="A-baseline")
+                                               inp_res=inp_res)
+    run_diagnostic(model_a, loader, n_step=N_STEP, desc="diagnostic")
     for h in handles_a:
         h.remove()
     del model_a
@@ -976,15 +978,15 @@ def main():
 
     # Save the raw per-vector absmax of every layer
     save_absmax_npz(stats_baseline,
-                    os.path.join(OUT_DIR, "absmax_raw_A_baseline_7b.npz"))
+                    os.path.join(OUT_DIR, "absmax_raw.npz"))
 
     # ------------------------------------------------------------------ #
-    # [3] Figure A - root cause analysis + figure                        #
+    # [3] QZR/ODR analysis + overview figure                             #
     # ------------------------------------------------------------------ #
-    print("\n[3/4] Computing root cause -> Figure A ...")
-    df_a, verdict_a = compute_rootcause(stats_baseline, dac_bits=DAC_BITS,
-                                        adc_bits=ADC_BITS, figure_id="A",
-                                        run_tag=RUN_TAG)
+    print("\n[3/4] Computing the QZR/ODR summary and the overview figure ...")
+    df_a, verdict_a = compute_qzr_odr(stats_baseline, dac_bits=DAC_BITS,
+                                      adc_bits=ADC_BITS,
+                                      run_tag=RUN_TAG)
     df_a.to_csv(CSV_A_SUMMARY, index=False)
     print(f"  -> {CSV_A_SUMMARY}")
 
@@ -993,11 +995,11 @@ def main():
     for s in stats_baseline.values():
         all_a_step_records.extend(s.step_records(
             "baseline", dac_bits=DAC_BITS, adc_bits=ADC_BITS,
-            figure_id="A", run_tag=RUN_TAG))
+            run_tag=RUN_TAG))
     pd.DataFrame(all_a_step_records).to_csv(CSV_A_STEPS, index=False)
     print(f"  -> {CSV_A_STEPS} ({len(all_a_step_records)} rows)")
 
-    figure_A(df_a, verdict_a, stats_baseline, dac_bits=DAC_BITS, n_step=N_STEP)
+    figure_overview(df_a, verdict_a, stats_baseline, dac_bits=DAC_BITS, n_step=N_STEP)
 
     del stats_baseline
     gc.collect()
@@ -1009,7 +1011,7 @@ def main():
     print("[4/4] Validation + Summary")
     print("=" * 60)
 
-    COMMON_COLS = ["figure_id", "run_tag", "variant", "dac_bits", "adc_bits",
+    COMMON_COLS = ["run_tag", "variant", "dac_bits", "adc_bits",
                    "inp_bound", "inp_res", "res_ratio", "step_size", "nm_thres",
                    "layer_idx", "sublayer"]
     METRIC_COLS = ["EZR", "QZR_all", "QZR_nonzero", "ODR", "cosine_sim",

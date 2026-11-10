@@ -21,9 +21,7 @@ wandb/
 *.pt
 *.pth
 *.ckpt
-outputs/
 experiments/**/results/
 experiments/system_model/output/
 /data/
 experiments/mnist/data/
-/tmp/

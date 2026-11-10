@@ -6,12 +6,12 @@
 
 """Sub-pulse diagnostic figure (mu ECDF and update quality)
 
-Reads the run directories written by ../tikitaka/launchers/subpulse_diagnostics.sh
-(single_rpu stochastic runs at 8, 10, 12 and 14 bit: mu_distribution.json and
-update_diagnostics_summary.json).
+Reads the run directories written by ../tikitaka/run_subpulse_diagnostics.sh
+(single_rpu stochastic runs at 8, 10, 12, 14 and 16 bit: mu_distribution.json
+and update_diagnostics_summary.json).
 
 subpulse_overview.png (2 panels):
-  (a) mu ECDF by bit-width (stochastic 8/10/12/14b)
+  (a) mu ECDF by bit-width (stochastic 8/10/12/14/16b)
   (b) Update quality vs bit-width: cosine similarity + recovery ratio
 """
 
@@ -30,7 +30,7 @@ _cli = argparse.ArgumentParser(description=__doc__.splitlines()[0])
 _cli.add_argument("--results-dir", type=str,
                   default=os.path.join(HERE, "..", "tikitaka", "results",
                                        "subpulse_diagnostics"),
-                  help="output directory of launchers/subpulse_diagnostics.sh")
+                  help="output directory of run_subpulse_diagnostics.sh")
 _cli.add_argument("--out-dir", type=str, default="./results/subpulse_figures")
 _args = _cli.parse_args()
 BASE = _args.results_dir
@@ -47,7 +47,7 @@ plt.rcParams.update({
     "savefig.bbox": "tight",
 })
 
-BIT_COLORS = {6: "#9467bd", 8: "#d62728", 10: "#ff7f0e", 12: "#2ca02c", 14: "#1f77b4"}
+BIT_COLORS = {8: "#d62728", 10: "#ff7f0e", 12: "#2ca02c", 14: "#1f77b4", 16: "#9467bd"}
 
 
 # ===================================================================
@@ -121,7 +121,7 @@ def plot_overview():
     fig, (ax_ecdf, ax_quality) = plt.subplots(1, 2, figsize=(12, 4.5))
 
     # -- (a) mu ECDF by bit-width --
-    bits_list = [8, 10, 12, 14]
+    bits_list = [8, 10, 12, 14, 16]
     for bits in bits_list:
         data = load_mu_distribution(f"single_rpu_stoch_{bits}b")
         if data is None:

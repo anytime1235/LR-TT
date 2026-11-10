@@ -134,10 +134,11 @@ class UpdateParameters(_PrintableMixin):
     """Whether to use manual (fixed) scaling factors instead of dynamic calculation.
 
     When True, ``manual_x_scaling`` and ``manual_d_scaling`` are used directly
-    as the B and A factors respectively and the bit length is ``desired_bl``,
-    bypassing the automatic scaling logic; the pulse probabilities then do not
-    depend on the magnitude of the learning rate. This is useful for hardware-realistic
-    simulations where scaling factors are fixed.
+    as the B and A factors respectively and the bit length is ``desired_bl``.
+    Use it with ``update_management=False`` and ``update_bl_management=False``;
+    the pulse probabilities then depend neither on the learning rate nor on the
+    input and error maxima. This is useful for hardware-realistic simulations
+    where scaling factors are fixed.
 
     Note: aihwkit uses A for d (gradient) scaling and B for x (input) scaling.
     """

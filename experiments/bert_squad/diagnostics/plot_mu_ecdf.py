@@ -5,16 +5,16 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 
-"""Plot measured mu ECDF from the sub-pulse diagnostic runs (Fig. 5e).
+"""Plot measured mu ECDF from the sub-pulse diagnostic runs.
 
 Reads mu_distribution.json from the single_rpu stochastic run directories
-(single_rpu_stoch_{8,10,12,14}b) and plots one ECDF per bit-width of the
+(single_rpu_stoch_{8,10,12,14,16}b) and plots one ECDF per bit-width of the
 measured mu distribution, summed over all diagnosed tiles and steps.
 
 Usage:
     python plot_mu_ecdf.py [--results-dir DIR] [--output PATH]
 
-Requires: the run directories of ../tikitaka/launchers/subpulse_diagnostics.sh,
+Requires: the run directories of ../tikitaka/run_subpulse_diagnostics.sh,
 whose update diagnostics write mu_distribution.json (histogram of the
 per-element mu values).
 """
@@ -90,7 +90,7 @@ def frac_below_threshold(bin_edges, counts, threshold=1.0):
 # Plotting
 # ============================================================================
 
-BIT_COLORS = {8: '#d62728', 10: '#ff7f0e', 12: '#2ca02c', 14: '#1f77b4'}
+BIT_COLORS = {8: '#d62728', 10: '#ff7f0e', 12: '#2ca02c', 14: '#1f77b4', 16: '#9467bd'}
 
 
 def plot_ecdf_by_bitwidth(ax, base_dir, method_prefix, bits_list, title=None):
@@ -148,8 +148,8 @@ def main():
                                              "subpulse_diagnostics"),
                         help="Base directory containing run subdirectories "
                              "(default: ../tikitaka/results/subpulse_diagnostics, "
-                             "the default RESULTS_DIR of "
-                             "launchers/subpulse_diagnostics.sh)")
+                             "the default output directory of "
+                             "run_subpulse_diagnostics.sh)")
     parser.add_argument("--output", type=str,
                         default="./results/mu_ecdf/mu_distribution_measured_ecdf.png",
                         help="Output plot path")
@@ -174,7 +174,7 @@ def main():
         print()
         print("Run:")
         print("  cd experiments/bert_squad/tikitaka")
-        print("  bash launchers/subpulse_diagnostics.sh")
+        print("  bash run_subpulse_diagnostics.sh")
         print("=" * 60)
         return
 
@@ -182,7 +182,7 @@ def main():
 
     # ECDF per bit-width
     plot_ecdf_by_bitwidth(
-        ax, base_dir, "single_rpu_stoch", [8, 10, 12, 14],
+        ax, base_dir, "single_rpu_stoch", [8, 10, 12, 14, 16],
         title=r'Measured $\mu$ ECDF - single_rpu stochastic (all steps)')
 
     plt.tight_layout()

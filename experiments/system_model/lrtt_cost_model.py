@@ -8,19 +8,18 @@
 
 Implements the latency, energy and storage analysis of the paper (Methods,
 "System-level latency, energy, and storage analysis"; Supplementary Section
-S7): per-token operation counts, auxiliary cell and tile counts,
+7): per-token operation counts, auxiliary cell and tile counts,
 auxiliary-path latency and energy, the pulse-length and update-energy
 sensitivities, and the full-system decomposition into core MVM, auxiliary
-path, digital attention and remaining digital operations.  Covers
-Fig. 7a-l, the Fig. 2b table, Supplementary Table S1 and Supplementary
-Fig. S12b,c.
+path, digital attention and remaining digital operations.  See README.md
+for the corresponding figures and tables.
 
 All quantities are per token.  The batch size enters only through the
-amortization of transfer events over B x S token positions.
+amortization of transfer events over B x S x transfer_every token positions.
 
 Usage::
 
-    python lrtt_cost_model.py            # nominal point: printed tables, CSV/JSON in ./output
+    python lrtt_cost_model.py            # nominal point: printed tables, CSV/JSON in output/ next to this script
     python lrtt_cost_model.py --plots    # also draws the panels (requires matplotlib)
 """
 
@@ -83,7 +82,7 @@ class Params:
     p_dig: float = 1280.0  # digital throughput P_dig [ops/ns]
     eps_dig_pj: float = 1.0  # digital energy per op eps_dig [pJ/op]
     transfer_every: int = 1  # optimizer steps between transfer events
-    # Digital operation counts, Supplementary Section S7 (O_attn and O_other).
+    # Digital operation counts, Supplementary Section 7 (O_attn and O_other).
     c_sm: int = 4  # ops per softmax element, forward or backward
     n_ln: int = 25  # LayerNorm instances: two per block plus the embedding LayerNorm
     c_ln: int = 18  # ops per LayerNorm element, forward plus backward
@@ -308,7 +307,7 @@ def full_system(p, method, target="all", seq_len=None, rank=None, bl=None, kappa
 
 
 def nominal_bars(p, target="qkvo"):
-    """Fig. 7a-d: TT, LR-TT (conventional) and LR-TT (ADC-less) at the nominal point."""
+    """Auxiliary-path costs of TT, LR-TT (conventional) and LR-TT (ADC-less) at the nominal point."""
     rows = []
     for label, method, t_proj in (
         ("tikitaka", "tt", None),
@@ -342,7 +341,7 @@ def nominal_bars(p, target="qkvo"):
 
 
 def rank_sweep(p, ranks=RANKS, targets=TARGETS):
-    """Fig. 7e-h: TT / LR-TT ratios of ops, energy, cells and tiles versus rank."""
+    """TT / LR-TT ratios of ops, energy, cells and tiles versus rank."""
     rows = []
     for target in targets:
         for r in ranks:
@@ -372,7 +371,7 @@ def rank_sweep(p, ranks=RANKS, targets=TARGETS):
 
 
 def bl_sweep(p, bls=PULSE_LENGTHS):
-    """Fig. 7i: update fraction chi(BL) for the conventional and ADC-less read windows."""
+    """Update fraction chi(BL) for the conventional and ADC-less read windows."""
     rows = []
     for bl in bls:
         t_upd = bl * p.t_pulse_ns
@@ -390,7 +389,7 @@ def bl_sweep(p, bls=PULSE_LENGTHS):
 
 
 def kappa_sweep(p, kappas=None, ranks=KAPPA_RANKS, target="qkvo"):
-    """Fig. 7j: R_E(kappa_e, r) on the Q/K/V/O mapping."""
+    """Energy ratio R_E(kappa_e, r) on the Q/K/V/O mapping."""
     if kappas is None:
         kappas = np.round(np.logspace(-1, 1, 41), 6)
     rows = []
@@ -403,7 +402,7 @@ def kappa_sweep(p, kappas=None, ranks=KAPPA_RANKS, target="qkvo"):
 
 
 def seq_len_sweep(p, seq_lens=SEQ_LENS, target="all"):
-    """Fig. 7k,l and Supplementary Fig. S12b,c: full-system latency and energy versus S."""
+    """Full-system latency and energy versus sequence length S."""
     rows = []
     for s in seq_lens:
         for method in METHODS:
@@ -420,7 +419,7 @@ def seq_len_sweep(p, seq_lens=SEQ_LENS, target="all"):
 
 
 def decomposition_table(p, method="lrtt", target="all"):
-    """Supplementary Table S1: component-level ops, latency and energy per token."""
+    """Component-level ops, latency and energy per token."""
     f = full_system(p, method, target=target)
     names = {
         "core": "Core-array MVM",
@@ -495,7 +494,7 @@ def print_nominal(p, target):
 def print_decomposition(p, target):
     for method in ("lrtt", "tt"):
         rows = decomposition_table(p, method, target)
-        print("Full system, %s, auxiliary target=%s, S=%d, r=%d, BL=%d (per token)" % (method.upper(), target.upper(), p.seq_len, p.rank, p.bl))
+        print("Full system, %s, auxiliary target=%s, S=%d, r=%d, BL=%d (per token)" % ({"tt": "TT", "lrtt": "LR-TT"}[method], target.upper(), p.seq_len, p.rank, p.bl))
         header = ("component", "ops [x1e6]", "latency [us]", "energy [uJ]")
         out = [(r["component"], "%.3f" % r["ops_per_token_M"], "%.3f" % r["latency_per_token_us"], "%.3f" % r["energy_per_token_uJ"]) for r in rows]
         print_table(header, out)
@@ -607,7 +606,7 @@ def draw_panels(p, outdir, bars, ranks, bls, kappas, seqs):
         a.legend(frameon=False, fontsize=8)
 
     fig.tight_layout()
-    path = os.path.join(outdir, "fig7_model.png")
+    path = os.path.join(outdir, "cost_model_panels.png")
     fig.savefig(path, dpi=150)
     plt.close(fig)
     return path
@@ -671,12 +670,12 @@ def main(argv=None):
     kappas = kappa_sweep(p)
     seqs = seq_len_sweep(p, target=args.system_target)
     table = decomposition_table(p, "lrtt", args.system_target)
-    write_csv(os.path.join(args.outdir, "fig7a_d_nominal.csv"), bars)
-    write_csv(os.path.join(args.outdir, "fig7e_h_rank_sweep.csv"), ranks)
-    write_csv(os.path.join(args.outdir, "fig7i_pulse_length.csv"), bls)
-    write_csv(os.path.join(args.outdir, "fig7j_kappa_e.csv"), kappas)
-    write_csv(os.path.join(args.outdir, "fig7k_l_seq_len.csv"), seqs)
-    write_csv(os.path.join(args.outdir, "tableS1_decomposition.csv"), table)
+    write_csv(os.path.join(args.outdir, "nominal_point.csv"), bars)
+    write_csv(os.path.join(args.outdir, "rank_sweep.csv"), ranks)
+    write_csv(os.path.join(args.outdir, "pulse_length_sweep.csv"), bls)
+    write_csv(os.path.join(args.outdir, "kappa_e_sweep.csv"), kappas)
+    write_csv(os.path.join(args.outdir, "seq_len_sweep.csv"), seqs)
+    write_csv(os.path.join(args.outdir, "component_decomposition.csv"), table)
     summary = {
         "params": asdict(p),
         "aux_path_nominal": {

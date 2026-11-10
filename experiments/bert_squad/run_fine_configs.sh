@@ -7,18 +7,19 @@
 # Run fine_bert_squad_lrtt.py for a set of configs, one after the other, in the foreground
 # on one GPU.
 #
-#   GPU=0 ./run_fine_configs.sh                          # every config under configs/
-#   GPU=1 ./run_fine_configs.sh rank_sweep_onehot t86    # one or more config groups
-#   ./run_fine_configs.sh figS9/fullC_r32.json           # single configs (relative to configs/)
+#   GPU=0 ./run_fine_configs.sh                                  # every config under configs/
+#   GPU=1 ./run_fine_configs.sh operating_point noise_af1nz0     # one or more config groups
+#   ./run_fine_configs.sh rank_sweep_onehot/fullC_r32.json       # single configs (relative to configs/)
 #
-# Config groups and paper panels (README_fine.md gives them per file pattern):
-#   rank_sweep_onehot  Fig. 5i, Supp. Fig. S10
-#   rank_sweep_set     Fig. 6b (ideal transfer)
-#   figS9              Figs. 5f, 6c, 6d; Supp. Figs. S7, S8a, S9a, S11; Supp. Section S8
-#   t86                Fig. 6c; Supp. Figs. S8a, S8b, S9b
-#   fig6c              Supp. Fig. S8a
-#   fig6c2             Supp. Fig. S8b
-#   s9ext              Supp. Figs. S9a, S9b
+# Config groups (README_fine.md describes them and lists the corresponding figures):
+#   operating_point     operating point; first- and last-tile diagnostics, per-cell records
+#   rank_sweep_set      best trial at each rank; ideal transfer
+#   rank_sweep_onehot   best trial at each rank; effective rank of C and of C - C_0
+#   asym_wmax_af0nz0    operating point; sweep of r_AF and auxiliary weight bound
+#   asym_wmax_af1nz0    r_AF = 1 set; sweep of r_AF and auxiliary weight bound
+#   noise_af1nz0        r_AF = 1 set at r_AF = 1; r_noise sweep
+#   noise_af1nz1        r_noise = 1 set at r_AF = 1; r_noise sweep
+#   noise_af0nz0        operating point at r_AF = 1; r_noise sweep
 #
 # The outputs of a run go to $OUT_DIR/<group>/ (default: results/BERT_SQUAD_LRTT_FINE next
 # to this script), its console output to $OUT_DIR/<group>/runlog_<name>.txt. PYTHON selects

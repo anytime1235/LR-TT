@@ -28,7 +28,6 @@ import math
 
 from aihwkit.simulator.tiles.analog import AnalogTileWithoutPeriphery
 from aihwkit.simulator.tiles.floating_point import FloatingPointTile
-from aihwkit.simulator.parameters.enums import PulseType
 
 
 class LRTTController:
@@ -74,12 +73,9 @@ class LRTTController:
         scale_transfer_lr: bool = True,
         transfer_fast_lr_ref: str = "geomean",
         rank_chunk: Optional[int] = None,
-        ab_bl_mgmt: Optional[Dict[str, Any]] = None,
-        transfer_bl_mgmt: Optional[Dict[str, Any]] = None,
         forward_inject: bool = False,
         num_reads: int = 1,
         multi_read_mode: str = "average",
-        update_mode: str = "lora",  # "lora" or "reconstruction"
         transfer_method: str = "onehot",  # "onehot", "direct", or "set"
         transfer_rank_schedule: str = "all",  # "all" or "round_robin"
         transfer_ranks_per_step: int = 1,  # ranks per transfer in round_robin mode
@@ -95,11 +91,11 @@ class LRTTController:
             tile_c: Tile of the core matrix C [d_size, x_size]
             d_size: Output dimension
             x_size: Input dimension
-            rank: LoRA rank (must be <= min(d_size, x_size))
+            rank: Rank of the auxiliary factors (<= min(d_size, x_size))
             transfer_lr: Transfer learning rate scalar
-            transfer_every: Transfer frequency (steps or samples)
-            units_in_mbatch: Whether transfer_every counts samples vs steps
-            lora_alpha: LoRA scaling factor alpha
+            transfer_every: Transfer period (mini-batches or samples, see units_in_mbatch)
+            units_in_mbatch: If True, transfer_every counts mini-batches; otherwise samples
+            lora_alpha: Scale alpha of A @ B
             reinit_gain: Kaiming uniform initialization multiplier (1.0 = standard PyTorch default)
             reinit_mode: Treatment of A and B after a transfer:
                         "standard" - A and B reinitialized after every transfer
@@ -109,17 +105,14 @@ class LRTTController:
             correct_gradient_magnitudes: Divide transfer LR by fast effective LR reference
             fast_lr, scale_transfer_lr, transfer_fast_lr_ref: see PythonLRTTDevice
             rank_chunk: Chunk size for transfer (None = full rank)
-            ab_bl_mgmt, transfer_bl_mgmt: stored as attributes; not read by the
-                   update or the transfer
             forward_inject: Enable forward injection y = C@x + alpha*A@(B@x)
             dynamic_te, dynamic_te_power, dynamic_te_min, dynamic_te_max,
             te_warmup_schedule, te_warmup_steps: transfer-period schedule
                    (see _update_dynamic_te)
             num_reads: Number of reads per rank during one-hot transfer (default 1)
             multi_read_mode: How to handle multiple reads: 'average' or 'per_read'
-            update_mode: A/B update mode: 'lora' (projected update) or
-                   'reconstruction' (gradient reconstruction)
-            transfer_method: Transfer method: "onehot", "direct", or "set" (exact floating-point update)
+            transfer_method: Transfer method: "onehot", "direct", or "set"
+                   (exact floating-point update)
             transfer_rank_schedule, transfer_ranks_per_step: ranks per transfer
                    ("all" or "round_robin")
             fi_continuous_alpha: alpha = effective transfer LR with forward injection
@@ -139,7 +132,7 @@ class LRTTController:
         self.x_size = x_size
         self.rank = rank
 
-        # LRTT parameters
+        # LR-TT parameters
         self.transfer_lr = transfer_lr
 
         self.transfer_every = transfer_every
@@ -155,7 +148,7 @@ class LRTTController:
         self.transfer_fast_lr_ref = transfer_fast_lr_ref
         self.auto_scale_mode = "none"    # Set from post_init
         self.auto_momentum = 0.99        # Set from post_init
-        # EMA state: lazy init (first update creates 0-dim CUDA tensors)
+        # EMA state: lazy init (first update creates 0-dim tensors on the input device)
         self.m_x = None
         self.m_d = None
         self.m_xb = None    # separate mode only
@@ -189,15 +182,10 @@ class LRTTController:
 
         self.num_reads = num_reads
         self.multi_read_mode = multi_read_mode
-        self.update_mode = update_mode
         self.transfer_method = transfer_method
         self.transfer_rank_schedule = transfer_rank_schedule
         self.transfer_ranks_per_step = transfer_ranks_per_step
         self._rr_rank_idx: int = 0  # Round-robin pointer: next transfer start rank
-
-        # BL management settings
-        self.ab_bl_mgmt = ab_bl_mgmt or {}
-        self.transfer_bl_mgmt = transfer_bl_mgmt or {}
 
         # Diagnostics: record last_transfer_delta at every transfer (off by default;
         # the BERT fine-tuning script enables it)
@@ -210,18 +198,6 @@ class LRTTController:
         self.num_b_updates = 0
         self.num_transfers = 0
         self.last_transfer_delta = None
-        self.last_actual_delta = None
-
-        # Cached buffers for efficiency
-        self._x_b_buffer: Optional[Tensor] = None
-        self._d_a_buffer: Optional[Tensor] = None
-        self._pad_buffer_a: Optional[Tensor] = None
-        self._pad_buffer_b: Optional[Tensor] = None
-
-        # C tile bound cache (not read by the transfer methods)
-        self._c_bounds_cached: bool = False
-        self._c_max_bound: Optional[Tensor] = None  # None means no clipping needed
-        self._c_min_bound: Optional[Tensor] = None
 
         # Device info - infer from tiles if not provided
         if device is None:
@@ -230,28 +206,33 @@ class LRTTController:
         self.device = device
         self.dtype = dtype
 
-        # Initialization flags: C is set by the layer (set_weights); A and B by reinit()
-        self._c_initialized = True
+        # Initialization flag of A and B (set by reinit())
         self._tiles_initialized = False
 
         # Transfer options
         self.transfer_micro_steps: int = 1          # M: number of micro-transfer repetitions
-        self.transfer_centering: bool = False       # Remove row/column means of the read A columns / B rows
-        self.transfer_normalize: bool = False       # Per-rank L2 normalization of the read A columns / B rows
+        # Remove row/column means of the read A columns / B rows
+        self.transfer_centering: bool = False
+        # Per-rank L2 normalization of the read A columns / B rows
+        self.transfer_normalize: bool = False
 
         # Transfer mode: "off", "pilot" (micro-stepped, optional gain calibration) or "sigma_delta"
         self.transfer_mode: str = "off"             # {"pilot", "sigma_delta", "off"}
-        self.transfer_gamma_mode: str = "off"       # "pilot": run the pilot gain measurement in transfer_mode "pilot";
-                                                    # also used as the mode when transfer_mode is empty
-        self.transfer_pilot_frac: float = 1.0/16.0  # Pilot transfer lr = |transfer_lr| * frac
+        # "pilot": pilot gain measurement in transfer_mode "pilot"
+        self.transfer_gamma_mode: str = "off"
+        # Pilot transfer lr = |transfer_lr| * frac
+        self.transfer_pilot_frac: float = 1.0 / 16.0
 
         # Sigma-Delta state for "sigma_delta" mode
-        self.sd_quantum: Optional[float] = None     # g: unit quantum for rank-wise pulses (None -> derive per transfer)
-        self.sd_acc: Optional[Tensor] = None        # h_k residuals [rank], persistent across transfers
+        # g: unit quantum for rank-wise pulses (None -> derive per transfer)
+        self.sd_quantum: Optional[float] = None
+        # h_k residuals [rank], persistent across transfers
+        self.sd_acc: Optional[Tensor] = None
 
         # --- Read averaging ---
         self.read_n_avg: int = 1                    # Reads averaged per rank (1 = single read)
-        self.differential_read: bool = False        # Use +e/-e differential (True) or +e only (False)
+        # Use +e/-e differential (True) or +e only (False)
+        self.differential_read: bool = False
 
         # --- AGC (Automatic Gain Control) settings ---
         self.agc_enabled: bool = False              # Enable AGC for read amplitude optimization
@@ -259,25 +240,9 @@ class LRTTController:
         self.agc_max_iters: int = 6                 # Max iterations for AGC binary search
 
         # --- Two-Amplitude differential read settings ---
-        self.two_amp_enabled: bool = False          # Enable two-amplitude differential read (odd offset removal)
+        # Enable two-amplitude differential read (odd offset removal)
+        self.two_amp_enabled: bool = False
         self.two_amp_ratio: float = 0.5             # Ratio a1/a2 for two-amplitude method
-
-        # === Reconstruction update parameters (for update_mode='reconstruction') ===
-        self.recon_lambda_a: float = 1e-3
-        self.recon_lambda_b: float = 1e-3
-        self.recon_use_scalar_stabilizer: bool = False
-        self.recon_use_exact_gram: bool = False
-        self.recon_exact_gram_every: int = 0  # 0 = disabled, N = every N steps
-        self.recon_ema_beta: float = 0.9
-        self.recon_lr_scale: float = 1.0
-        self.recon_clip_norm: float = 10.0
-        self.recon_use_clip_norm: bool = False
-
-        # EMA state for scalar stabilizer (sA = ||A||^2/rank, sB = ||B||^2/rank)
-        self._ema_sA: float = 0.0
-        self._ema_sB: float = 0.0
-        self._ema_initialized: bool = False
-        self._recon_step_counter: int = 0
 
         # Transfer one-hot vectors cache
         self._transfer_vec_a: Optional[Tensor] = None
@@ -315,8 +280,8 @@ class LRTTController:
     def _is_hardware_mode(self) -> bool:
         """Check if tiles are in hardware mode (use_manual_scaling=True).
 
-        In hardware mode, learning rate cannot be configured - weight updates
-        are purely determined by pulse coincidences and dw_min.
+        In hardware mode (with update management off), weight updates are
+        determined by the manual scales, the bit length and dw_min.
 
         Returns:
             True if use_manual_scaling=True in tile config, False otherwise.
@@ -327,7 +292,8 @@ class LRTTController:
         # Check tile_a's rpu_config for use_manual_scaling
         try:
             if hasattr(self.tile_a, 'rpu_config') and hasattr(self.tile_a.rpu_config, 'update'):
-                self._hardware_mode = getattr(self.tile_a.rpu_config.update, 'use_manual_scaling', False)
+                self._hardware_mode = getattr(self.tile_a.rpu_config.update,
+                                              'use_manual_scaling', False)
             else:
                 self._hardware_mode = False
         except Exception:
@@ -337,7 +303,8 @@ class LRTTController:
 
     def _ensure_sd_state(self) -> None:
         """Ensure sigma-delta state tensors exist on the right device/dtype."""
-        if self.sd_acc is None or self.sd_acc.numel() != self.rank or self.sd_acc.device != self.device:
+        if (self.sd_acc is None or self.sd_acc.numel() != self.rank
+                or self.sd_acc.device != self.device):
             self.sd_acc = torch.zeros(self.rank, device=self.device, dtype=self.dtype)
 
     def _diff_read(self, tile, e: Tensor, amp: float, mode: str, read_n_avg: int) -> Tensor:
@@ -370,7 +337,8 @@ class LRTTController:
             acc = d if acc is None else (acc + d)
         return acc / float(read_n_avg)
 
-    def _pick_amp_agc(self, tile, e: Tensor, mode: str, margin: float = 0.85, max_iters: int = 6) -> float:
+    def _pick_amp_agc(self, tile, e: Tensor, mode: str, margin: float = 0.85,
+                      max_iters: int = 6) -> float:
         """Automatic Gain Control: pick amplitude to maximize SNR without clipping.
 
         Uses binary search to find the largest amplitude that keeps output within
@@ -423,7 +391,8 @@ class LRTTController:
 
         return amp
 
-    def _two_amp_read(self, tile, e: Tensor, mode: str, read_n_avg: int = 8, margin: float = 0.85) -> tuple:
+    def _two_amp_read(self, tile, e: Tensor, mode: str, read_n_avg: int = 8,
+                      margin: float = 0.85) -> tuple:
         """Two-amplitude differential read to cancel odd offset.
 
         The one-hot output model is: d(a) = a*w_k + b_odd
@@ -478,42 +447,6 @@ class LRTTController:
         # Default based on CUDA availability
         return torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    def _get_tile_device(self) -> torch.device:
-        """Get device that tiles expect for operations."""
-        # Cached device of the controller
-        return self.device
-
-    def _get_tile_dtype(self) -> torch.dtype:
-        """Get common dtype from tiles."""
-        # Cached dtype of the controller
-        return self.dtype
-
-    def _ensure_buffers(self, batch_size: int) -> None:
-        """Ensure scratch buffers are allocated for given batch size."""
-        if (self._x_b_buffer is None or
-            self._x_b_buffer.size(-1) != batch_size):
-
-            # Use cached device
-            device = self.device
-
-            # Projection buffers
-            self._x_b_buffer = torch.zeros(
-                self.rank, batch_size, device=device, dtype=self.dtype
-            )
-            self._d_a_buffer = torch.zeros(
-                self.rank, batch_size, device=device, dtype=self.dtype
-            )
-
-            # Padding buffers must match the tile input dimensions:
-            # the A tile expects [x_size, batch] inputs,
-            # the B tile expects [d_size, batch] errors
-            self._x_pad = torch.zeros(
-                self.x_size, batch_size, device=device, dtype=self.dtype
-            )
-            self._d_pad = torch.zeros(
-                self.d_size, batch_size, device=device, dtype=self.dtype
-            )
-
     def reinit(self) -> None:
         """Reinit A,B matrices based on reinit_mode, a_init_mode, and b_init_mode.
 
@@ -547,13 +480,11 @@ class LRTTController:
                     return
                 tile.tile.reset_columns(0, -1, 1.0)
 
-            def _get_raw_gpu(tile):
-                return tile.tile.get_weights().to(self.device)
-
             if self.reinit_mode == "standard":
                 # A matrix: Use a_init_mode
                 if self.a_init_mode == "kaiming":
-                    A_init = torch.empty(self.d_size, self.rank, device=self.device, dtype=self.dtype)
+                    A_init = torch.empty(self.d_size, self.rank, device=self.device,
+                                         dtype=self.dtype)
                     nn.init.kaiming_uniform_(A_init, a=math.sqrt(5))
                     A_init *= self.reinit_gain
                     _set_raw(self.tile_a, A_init)
@@ -562,9 +493,11 @@ class LRTTController:
 
                 # B matrix: Use b_init_mode
                 if self.b_init_mode == "zero":
-                    B_init = torch.zeros(self.rank, self.x_size, device=self.device, dtype=self.dtype)
+                    B_init = torch.zeros(self.rank, self.x_size, device=self.device,
+                                         dtype=self.dtype)
                 else:  # "kaiming"
-                    B_init = torch.empty(self.rank, self.x_size, device=self.device, dtype=self.dtype)
+                    B_init = torch.empty(self.rank, self.x_size, device=self.device,
+                                         dtype=self.dtype)
                     nn.init.kaiming_uniform_(B_init, a=math.sqrt(5))
                     B_init *= self.reinit_gain
                 _set_raw(self.tile_b, B_init)
@@ -575,7 +508,8 @@ class LRTTController:
                 if not self._tiles_initialized:
                     # First time: Use a_init_mode for A initialization
                     if self.a_init_mode == "kaiming":
-                        A_init = torch.empty(self.d_size, self.rank, device=self.device, dtype=self.dtype)
+                        A_init = torch.empty(self.d_size, self.rank, device=self.device,
+                                             dtype=self.dtype)
                         nn.init.kaiming_uniform_(A_init, a=math.sqrt(5))
                         A_init *= self.reinit_gain
                         _set_raw(self.tile_a, A_init)
@@ -584,9 +518,11 @@ class LRTTController:
 
                     # B matrix: Use b_init_mode
                     if self.b_init_mode == "zero":
-                        B_init = torch.zeros(self.rank, self.x_size, device=self.device, dtype=self.dtype)
+                        B_init = torch.zeros(self.rank, self.x_size, device=self.device,
+                                             dtype=self.dtype)
                     else:  # "kaiming"
-                        B_init = torch.empty(self.rank, self.x_size, device=self.device, dtype=self.dtype)
+                        B_init = torch.empty(self.rank, self.x_size, device=self.device,
+                                             dtype=self.dtype)
                         nn.init.kaiming_uniform_(B_init, a=math.sqrt(5))
                         B_init *= self.reinit_gain
                     _set_raw(self.tile_b, B_init)
@@ -599,9 +535,11 @@ class LRTTController:
                 if not self._tiles_initialized:
                     # First time: Use b_init_mode
                     if self.b_init_mode == "zero":
-                        B_init = torch.zeros(self.rank, self.x_size, device=self.device, dtype=self.dtype)
+                        B_init = torch.zeros(self.rank, self.x_size, device=self.device,
+                                             dtype=self.dtype)
                     else:  # "kaiming"
-                        B_init = torch.empty(self.rank, self.x_size, device=self.device, dtype=self.dtype)
+                        B_init = torch.empty(self.rank, self.x_size, device=self.device,
+                                             dtype=self.dtype)
                         nn.init.kaiming_uniform_(B_init, a=math.sqrt(5))
                         B_init *= self.reinit_gain
                     _set_raw(self.tile_b, B_init)
@@ -616,18 +554,6 @@ class LRTTController:
             self.tile_a.clip_weights()
         if hasattr(self.tile_b, 'clip_weights'):
             self.tile_b.clip_weights()
-
-        # Kaiming-uniform initialization of C with forward injection, only if
-        # _c_initialized is False (it is set to True at construction)
-        if self.forward_inject_enabled and not self._c_initialized:
-            # Kaiming uniform init (same as PyTorch nn.Linear default)
-            C_init = torch.empty(self.d_size, self.x_size, device=self.device, dtype=self.dtype)
-            nn.init.kaiming_uniform_(C_init, a=math.sqrt(5))
-            C_init *= self.reinit_gain
-            self.tile_c.set_weights(C_init)
-            if hasattr(self.tile_c, 'clip_weights'):
-                self.tile_c.clip_weights()
-            self._c_initialized = True
 
         # Reset counters
         self.transfer_counter = 0
@@ -702,11 +628,7 @@ class LRTTController:
         in_trans: bool = False,
         out_trans: bool = False
     ) -> None:
-        """Update A and B with rank-r gradient approximation.
-
-        When update_mode='lora': projected LR-TT update (_ab_weight_update_lora).
-        When update_mode='reconstruction': gradient reconstruction
-        (_ab_weight_update_reconstruction).
+        """Update A and B with the projected LR-TT update (_ab_weight_update_lora).
 
         Args:
             x: Input tensor
@@ -715,11 +637,7 @@ class LRTTController:
             in_trans: Whether x is transposed
             out_trans: Whether d is transposed
         """
-        # Branch based on update_mode
-        if self.update_mode == "reconstruction":
-            return self._ab_weight_update_reconstruction(x, d, lr, in_trans, out_trans)
-        else:
-            return self._ab_weight_update_lora(x, d, lr, in_trans, out_trans)
+        return self._ab_weight_update_lora(x, d, lr, in_trans, out_trans)
 
     def _lazy_init_ema(self, device: torch.device) -> None:
         """Lazily initialize EMA tensors on the correct device."""
@@ -736,8 +654,9 @@ class LRTTController:
     def _update_ema_exact(m_old: Tensor, amax_seq: Tensor, momentum: float) -> Tensor:
         """N sequential per-sample EMA updates in closed form.
 
-        Per-sample EMA of the auto-scale statistics, as in aihwkit's C++
-        updateAutoScale (rpu_chopped_transfer_device.cpp):
+        Per-sample EMA of the auto-scale statistics after aihwkit's C++
+        updateAutoScale (rpu_chopped_transfer_device.cpp), with every
+        per-sample maximum entering the EMA:
           - Cold start (m_old <= 0): m = amax_seq[0]
           - Further samples: m = (1-tau) * m + tau * amax  with tau = (1-mu)/N
 
@@ -780,7 +699,7 @@ class LRTTController:
         """Update EMA statistics and compute lr_eff_a/b for auto_scale_mode.
 
         Used by _ab_weight_update_lora and by the forward_inject=True hook.
-        The EMA is the per-sample EMA of aihwkit's C++ chopped-transfer device
+        The EMA follows the per-sample EMA of aihwkit's C++ chopped-transfer device
         (updateAutoScale, see _update_ema_exact).
 
         Args:
@@ -788,7 +707,7 @@ class LRTTController:
             d: Gradient w.r.t. output [batch, ..., d_size]
             XB: B@x projection [batch, ..., rank]
             DA: A^T@d projection [batch, ..., rank]
-            m_batch: Mini-batch size (not used; tau uses the number of amax values)
+            m_batch: Mini-batch size of the update
         """
         self._lazy_init_ema(x.device)
 
@@ -900,214 +819,6 @@ class LRTTController:
         self._last_m_batch = m_batch
         self.transfer_counter += m_batch
 
-    def _ab_weight_update_reconstruction(
-        self,
-        x: Tensor,
-        d: Tensor,
-        lr: float,
-        in_trans: bool = False,
-        out_trans: bool = False
-    ) -> None:
-        """TikiTaka-style gradient reconstruction update for A and B.
-
-        When forward_inject=False, the forward pass uses only C (y = Cx), so A,B
-        don't appear in the loss. Instead of using LoRA chain rule, we treat A,B
-        as "gradient buffers" and minimize:
-
-            L_rec(A,B) = 1/2 ||AB + G||_F^2 + (lambda_a/2)||A||_F^2 + (lambda_b/2)||B||_F^2
-
-        where G = D^T @ X is the ideal gradient for C. This makes AB ~ -G,
-        so that `C += transfer_lr * AB` implements SGD descent: C -= transfer_lr * G.
-
-        Gradients:
-            dL_rec/dA = A(BB^T) + GB^T + lambda_a*A
-            dL_rec/dB = (A^TA)B + A^TG + lambda_b*B
-
-        Hardware mapping:
-            - Hebbian terms (GB^T, A^TG):
-                XB = tile_b.forward(X)
-                tile_a.update(XB, D)  -> A -= lr * D^T @ XB = A -= lr * GB^T
-                DA = tile_a.backward(D)
-                tile_b.update(X, DA)  -> B -= lr * DA^T @ X = B -= lr * A^TG
-
-            - Stabilizer terms: Use scalar approximation or exact Gram
-        """
-        # 0) Normalize to [batch, feat] format
-        if in_trans:
-            x = x.t()
-        if out_trans:
-            d = d.t()
-
-        # 1) Effective learning rate (no lora_alpha in reconstruction mode)
-        lr_rec = lr * self.recon_lr_scale
-
-        # 2) Projections for Hebbian terms
-        with torch.no_grad():
-            XB = self.tile_b.forward(x)  # [batch, rank]
-            DA = self.tile_a.backward(d)  # [batch, rank]
-
-        # 3) Hebbian updates: A -= lr * GB^T, B -= lr * A^TG
-        # A update: A -= lr_rec * D^T @ XB = A -= lr_rec * GB^T
-        lr_a_old = self.tile_a.get_learning_rate()
-        self.tile_a.set_learning_rate(lr_rec)
-        if hasattr(self.tile_a, '_orig_update'):
-            self.tile_a._orig_update(XB, d)
-        else:
-            self.tile_a.update(XB, d)
-        self.tile_a.set_learning_rate(lr_a_old)
-        self.num_a_updates += 1
-
-        # B update: B -= lr_rec * DA^T @ X = B -= lr_rec * A^TG
-        lr_b_old = self.tile_b.get_learning_rate()
-        self.tile_b.set_learning_rate(lr_rec)
-        if hasattr(self.tile_b, '_orig_update'):
-            self.tile_b._orig_update(x, DA)
-        else:
-            self.tile_b.update(x, DA)
-        self.tile_b.set_learning_rate(lr_b_old)
-        self.num_b_updates += 1
-
-        # 4) Stabilizer terms (prevent ||A@B|| growth)
-        self._apply_reconstruction_stabilizer(lr_rec)
-
-        # 5) Optional norm clipping (recon_use_clip_norm)
-        if self.recon_use_clip_norm:
-            self._clip_ab_norms(max_norm=self.recon_clip_norm)
-
-        # 6) Dynamic TE update (before counter check)
-        self._update_dynamic_te(lr)
-
-        # 7) Counter (always += m_batch, matching TikiTaka convention)
-        m_batch = x.shape[0]
-        self._last_m_batch = m_batch
-        self.transfer_counter += m_batch
-
-    def _apply_reconstruction_stabilizer(self, lr_rec: float) -> None:
-        """Apply stabilizer terms for reconstruction update.
-
-        Uses forward/backward to read weights and update() to apply decay,
-        avoiding expensive get_weights()/set_weights() calls.
-        """
-        with torch.no_grad():
-            device = self.device
-
-            # Read A using forward: tile_a.forward(I) = I @ A.T = A.T
-            I_rank = torch.eye(self.rank, device=device, dtype=self.dtype)
-            A_T = self.tile_a.forward(I_rank)  # [rank, d_size] = A.T
-
-            # Read B using backward: tile_b.backward(I) = I @ B = B
-            B_read = self.tile_b.backward(I_rank)  # [rank, x_size] = B
-
-            # Compute norms for scalar stabilizer
-            A_norm_sq = torch.sum(A_T ** 2).item()
-            B_norm_sq = torch.sum(B_read ** 2).item()
-            sA = A_norm_sq / self.rank  # tr(A^TA)/rank
-            sB = B_norm_sq / self.rank  # tr(BB^T)/rank
-
-            # Update EMA estimates
-            if not self._ema_initialized:
-                self._ema_sA = sA
-                self._ema_sB = sB
-                self._ema_initialized = True
-            else:
-                beta = self.recon_ema_beta
-                self._ema_sA = beta * self._ema_sA + (1 - beta) * sA
-                self._ema_sB = beta * self._ema_sB + (1 - beta) * sB
-
-            # Determine whether to use exact Gram this step
-            self._recon_step_counter += 1
-            use_exact_this_step = self.recon_use_exact_gram or (
-                self.recon_exact_gram_every > 0 and
-                self._recon_step_counter % self.recon_exact_gram_every == 0
-            )
-
-            if use_exact_this_step:
-                # Exact Gram matrix stabilizer
-                A_rank = A_T.t()  # [d_size, rank]
-                B_rank = B_read   # [rank, x_size]
-
-                BBT = B_rank @ B_rank.t()  # [rank, rank]
-                ATA = A_rank.t() @ A_rank  # [rank, rank]
-
-                # Combined stabilizer + L2: d_A = A @ BBT + lambda_a * A = A @ (BBT + lambda_a*I)
-                BBT_reg = BBT + self.recon_lambda_a * I_rank
-                ATA_reg = ATA + self.recon_lambda_b * I_rank
-
-                # Apply A -= lr_rec * A @ BBT_reg using tile.update
-                d_A = (A_rank @ BBT_reg).t()  # [rank, d_size]
-                lr_old_a = self.tile_a.get_learning_rate()
-                self.tile_a.set_learning_rate(lr_rec)
-                self.tile_a.update(I_rank, d_A.t())
-                self.tile_a.set_learning_rate(lr_old_a)
-
-                # B -= lr_rec * ATA_reg @ B
-                lr_old_b = self.tile_b.get_learning_rate()
-                self.tile_b.set_learning_rate(lr_rec)
-                self.tile_b.update(B_rank, ATA_reg.t())
-                self.tile_b.set_learning_rate(lr_old_b)
-
-            elif self.recon_use_scalar_stabilizer:
-                # Scalar approximation: BB^T ~ sB*I, A^TA ~ sA*I
-                # Exponential decay (always positive, no sign flip risk)
-                exp_arg_A = lr_rec * (self._ema_sB + self.recon_lambda_a)
-                exp_arg_B = lr_rec * (self._ema_sA + self.recon_lambda_b)
-
-                # Clamp exponent to prevent extreme decay
-                exp_arg_A = min(exp_arg_A, 3.0)
-                exp_arg_B = min(exp_arg_B, 3.0)
-
-                decay_A = math.exp(-exp_arg_A)
-                decay_B = math.exp(-exp_arg_B)
-
-                # Apply A *= decay using tile.update: A -= (1-decay)*A
-                c_A = 1.0 - decay_A
-                if c_A > 1e-8:
-                    lr_old_a = self.tile_a.get_learning_rate()
-                    self.tile_a.set_learning_rate(c_A)
-                    self.tile_a.update(I_rank, A_T.t())
-                    self.tile_a.set_learning_rate(lr_old_a)
-
-                c_B = 1.0 - decay_B
-                if c_B > 1e-8:
-                    lr_old_b = self.tile_b.get_learning_rate()
-                    self.tile_b.set_learning_rate(c_B)
-                    self.tile_b.update(B_read, I_rank)
-                    self.tile_b.set_learning_rate(lr_old_b)
-
-    def _clip_ab_norms(self, max_norm: float = 10.0) -> None:
-        """Scale A and B down to the Frobenius norm max_norm where they exceed it.
-
-        Uses forward/backward to read weights and update() to apply scaling.
-        """
-        with torch.no_grad():
-            device = self.device
-
-            # Read A using forward: tile_a.forward(I) = I @ A.T = A.T
-            I_rank_a = torch.eye(self.rank, device=device, dtype=self.dtype)
-            A_T = self.tile_a.forward(I_rank_a)  # [rank, d_size] = A.T
-            A_norm = torch.norm(A_T).item()
-
-            if A_norm > max_norm:
-                scale = max_norm / A_norm
-                c = 1.0 - scale
-                lr_old = self.tile_a.get_learning_rate()
-                self.tile_a.set_learning_rate(c)
-                self.tile_a.update(I_rank_a, A_T.t())
-                self.tile_a.set_learning_rate(lr_old)
-
-            # Read B using backward: tile_b.backward(I) = I @ B = B
-            I_rank_b = torch.eye(self.rank, device=device, dtype=self.dtype)
-            B_read = self.tile_b.backward(I_rank_b)
-            B_norm = torch.norm(B_read).item()
-
-            if B_norm > max_norm:
-                scale = max_norm / B_norm
-                c = 1.0 - scale
-                lr_old = self.tile_b.get_learning_rate()
-                self.tile_b.set_learning_rate(c)
-                self.tile_b.update(B_read, I_rank_b)
-                self.tile_b.set_learning_rate(lr_old)
-
     def _compute_effective_transfer_lr(self) -> float:
         """Compute effective transfer LR with optional SGD scaling and gradient correction.
 
@@ -1142,7 +853,8 @@ class LRTTController:
             method: Transfer method override.
                    "onehot" - One-hot reading (analog-realistic pulsed update)
                    "direct" - Direct weight access (pulsed update)
-                   "set" - Exact floating-point update of C (no pulses)
+                   "set" - Exact floating-point update of C (no pulses; tile built
+                           with transfer_method="set")
                    If None, use self.transfer_method setting.
         """
         # Compute effective transfer LR once for all sub-methods
@@ -1167,7 +879,8 @@ class LRTTController:
         elif method == "set":
             self._ab_weight_transfer_set(rank_indices)
         else:
-            raise ValueError(f"Unknown transfer method: {method}. Use 'onehot', 'direct', or 'set'.")
+            raise ValueError(f"Unknown transfer method: {method}. "
+                             "Use 'onehot', 'direct', or 'set'.")
 
         # Reinit only the transferred ranks
         self._reinit_ranks(rank_indices)
@@ -1211,7 +924,8 @@ class LRTTController:
                 D_chunk = A_lr[:, off:end].contiguous()  # [d_size, cur]
                 X_chunk = B_lr[off:end, :].contiguous()  # [cur, x_size]
 
-                # Sign rule: PWU computes W += -lr * D @ X^T; the transfer needs W += +transfer_lr * D @ X^T
+                # Sign rule: PWU computes W += -lr * D @ X^T; the transfer needs
+                # W += +transfer_lr * D @ X^T
                 if self._eff_transfer_lr > 0:
                     D_chunk = -D_chunk
 
@@ -1235,8 +949,8 @@ class LRTTController:
         """Deterministic FP transfer via tile.update() with NoneWithDevice.
 
         C tile must be constructed with PulseType.NONE_WITH_DEVICE (set in
-        lrtt_tile.py create_update_params). This gives pure FP update with
-        device weight clipping, avoiding get_weights/set_weights CPU roundtrips.
+        lrtt_tile.py create_update_params). This gives a floating-point update
+        of C with device weight clipping, without writing C through set_weights().
 
         Args:
             rank_indices: List of rank indices to transfer.
@@ -1348,15 +1062,17 @@ class LRTTController:
                 amp_b = self._pick_amp_agc(self.tile_b, e, mode="bwd",
                                            margin=self.agc_margin, max_iters=self.agc_max_iters)
 
-                a_k = self._diff_read(self.tile_a, e, amp=amp_a, mode="fwd", read_n_avg=read_count).squeeze(0)
-                b_k = self._diff_read(self.tile_b, e, amp=amp_b, mode="bwd", read_n_avg=read_count).squeeze(0)
+                a_k = self._diff_read(self.tile_a, e, amp=amp_a, mode="fwd",
+                                      read_n_avg=read_count).squeeze(0)
+                b_k = self._diff_read(self.tile_b, e, amp=amp_b, mode="bwd",
+                                      read_n_avg=read_count).squeeze(0)
             elif read_count == 1:
                 if self.differential_read:
                     # Differential read: cancels DC offset (2x tile ops)
                     a_p = self.tile_a.forward(e).squeeze(0)   # [d_size]
                     a_m = self.tile_a.forward(-e).squeeze(0)  # [d_size]
                     b_p = self.tile_b.backward(e).squeeze(0)  # [x_size]
-                    b_m = self.tile_b.backward(-e).squeeze(0) # [x_size]
+                    b_m = self.tile_b.backward(-e).squeeze(0)  # [x_size]
                     a_k = 0.5 * (a_p - a_m)
                     b_k = 0.5 * (b_p - b_m)
                 else:
@@ -1365,8 +1081,10 @@ class LRTTController:
                     b_k = self.tile_b.backward(e).squeeze(0)  # [x_size]
             else:
                 # Multi-read averaging with amplitude=1.0
-                a_k = self._diff_read(self.tile_a, e, amp=1.0, mode="fwd", read_n_avg=read_count).squeeze(0)
-                b_k = self._diff_read(self.tile_b, e, amp=1.0, mode="bwd", read_n_avg=read_count).squeeze(0)
+                a_k = self._diff_read(self.tile_a, e, amp=1.0, mode="fwd",
+                                      read_n_avg=read_count).squeeze(0)
+                b_k = self._diff_read(self.tile_b, e, amp=1.0, mode="bwd",
+                                      read_n_avg=read_count).squeeze(0)
 
             A_cols.append(a_k)
             B_rows.append(b_k)
@@ -1424,8 +1142,8 @@ class LRTTController:
         Args:
             rank_indices: List of rank indices to transfer.
         """
-        # Select the mode (transfer_mode first, transfer_gamma_mode as fallback)
-        mode = getattr(self, 'transfer_mode', None) or self.transfer_gamma_mode
+        # Select the transfer mode
+        mode = self.transfer_mode
 
         if mode == "sigma_delta":
             self._ab_weight_transfer_onehot_sigma_delta(rank_indices)
@@ -1460,11 +1178,14 @@ class LRTTController:
                 # Optional centering/normalization
                 A_cols, B_rows = self._center_and_normalize(A_cols, B_rows)
 
-                # Record intended transfer delta for diagnostics (digital get_weights for fair comparison)
+                # Record intended transfer delta for diagnostics (digital get_weights
+                # for fair comparison)
                 if self.enable_diagnostics:
                     A_dg = self.tile_a.get_weights()[0]
                     B_dg = self.tile_b.get_weights()[0]
-                    self.last_transfer_delta = (self._eff_transfer_lr * (A_dg[:, rank_indices] @ B_dg[rank_indices, :])).detach()
+                    self.last_transfer_delta = (
+                        self._eff_transfer_lr * (A_dg[:, rank_indices] @ B_dg[rank_indices, :])
+                    ).detach()
 
                 # 2) Pilot-based gamma estimation (scalar calibration)
                 Z_norm2 = self._ze_norm2_via_gram(A_cols, B_rows) + 1e-12
@@ -1516,7 +1237,8 @@ class LRTTController:
                     ).item())
 
                 # 3) Main transfer: split the remaining lr over M_rest micro-transfers
-                lr_remain = lr_abs * gamma - (lr_pilot if self.transfer_gamma_mode == "pilot" else 0.0)
+                lr_remain = lr_abs * gamma - (lr_pilot if self.transfer_gamma_mode == "pilot"
+                                              else 0.0)
                 lr_remain = max(0.0, lr_remain)
                 M_rest = max(1, M_total - 1) if self.transfer_gamma_mode == "pilot" else M_total
 
@@ -1570,8 +1292,9 @@ class LRTTController:
                 # Print gamma at the first transfer (not when LRTT_SILENT is set)
                 import os
                 if self.num_transfers < 1 and not os.environ.get("LRTT_SILENT"):
-                    pilot_info = f"lr_pilot={lr_pilot:.3e} " if self.transfer_gamma_mode == "pilot" else ""
-                    print(f"[LRTT onehot] gamma={gamma:.3f} {pilot_info}"
+                    pilot_info = (f"lr_pilot={lr_pilot:.3e} "
+                                  if self.transfer_gamma_mode == "pilot" else "")
+                    print(f"[LR-TT onehot] gamma={gamma:.3f} {pilot_info}"
                           f"lr_remain={lr_remain:.3e} Znorm2={Z_norm2:.3e}")
 
             finally:
@@ -1607,11 +1330,14 @@ class LRTTController:
                 lr_step = lr_abs / M_total
                 self.tile_c.set_learning_rate(lr_step if lr_step > 0 else 1e-12)
 
-                # Record intended transfer delta for diagnostics (digital get_weights for fair comparison)
+                # Record intended transfer delta for diagnostics (digital get_weights
+                # for fair comparison)
                 if self.enable_diagnostics:
                     A_dg = self.tile_a.get_weights()[0]
                     B_dg = self.tile_b.get_weights()[0]
-                    self.last_transfer_delta = (self._eff_transfer_lr * (A_dg[:, rank_indices] @ B_dg[rank_indices, :])).detach()
+                    self.last_transfer_delta = (
+                        self._eff_transfer_lr * (A_dg[:, rank_indices] @ B_dg[rank_indices, :])
+                    ).detach()
 
                 # 4) micro-transfer
                 for ki in range(A_cols.shape[1]):
@@ -1655,20 +1381,25 @@ class LRTTController:
                 # Optional centering/normalization
                 A_cols, B_rows = self._center_and_normalize(A_cols, B_rows)
 
-                # Record intended transfer delta for diagnostics (digital get_weights for fair comparison)
+                # Record intended transfer delta for diagnostics (digital get_weights
+                # for fair comparison)
                 if self.enable_diagnostics:
                     A_dg = self.tile_a.get_weights()[0]
                     B_dg = self.tile_b.get_weights()[0]
-                    self.last_transfer_delta = (self._eff_transfer_lr * (A_dg[:, rank_indices] @ B_dg[rank_indices, :])).detach()
+                    self.last_transfer_delta = (
+                        self._eff_transfer_lr * (A_dg[:, rank_indices] @ B_dg[rank_indices, :])
+                    ).detach()
 
                 # 2) Sigma-delta state and parameters
                 self._ensure_sd_state()
                 lr_abs = float(abs(self._eff_transfer_lr))
-                g = float(self.sd_quantum) if (self.sd_quantum is not None and self.sd_quantum > 0.0) \
-                    else max(lr_abs / float(max(1, int(self.transfer_micro_steps))), 1e-12)
+                g = (float(self.sd_quantum)
+                     if (self.sd_quantum is not None and self.sd_quantum > 0.0)
+                     else max(lr_abs / float(max(1, int(self.transfer_micro_steps))), 1e-12))
 
                 # Target scalar per rank delta_k := |_eff_transfer_lr| (selected ranks only)
-                # 3) Sigma-delta integration/quantization: accumulate h_k -> integer pulses n_k, update the residual
+                # 3) Sigma-delta integration/quantization: accumulate h_k -> integer
+                #    pulses n_k, update the residual
                 ri = rank_indices  # selected ranks for this transfer step
                 self.sd_acc[ri] = self.sd_acc[ri] + lr_abs  # h_k += delta_k
                 n_sel_float = self.sd_acc[ri] / g
@@ -1708,8 +1439,9 @@ class LRTTController:
                 # Print the quantizer state at the first transfer
                 if self.num_transfers < 1:  # first transfer only
                     res_max = float(self.sd_acc.abs().max().item())
-                    print(f"[sigma_delta transfer] g={g:.3e}, nonzero_ranks={nonzero}, max_reps={max_rep}, "
-                          f"residual_max<=g/2? {res_max <= 0.5*g + 1e-12} (res_max={res_max:.3e})")
+                    print(f"[sigma_delta transfer] g={g:.3e}, nonzero_ranks={nonzero}, "
+                          f"max_reps={max_rep}, residual_max<=g/2? {res_max <= 0.5 * g + 1e-12} "
+                          f"(res_max={res_max:.3e})")
 
             finally:
                 # Restore the learning rate of C
@@ -1744,64 +1476,12 @@ class LRTTController:
 
         # Handle disabled forward injection
         if not self.forward_inject_enabled or self.rank == 0:
-            return self.tile_c.forward(x, in_trans=in_trans, out_trans=out_trans)
+            x_bf = x.t() if in_trans else x
+            y = self.tile_c.forward(x_bf)
+            return y.t() if out_trans else y
 
         # Analog forward passes of the three tiles (also for transposed inputs)
         return self._forward_inject_analog_unified(x, in_trans=in_trans, out_trans=out_trans)
-
-    def _forward_inject_digital_fallback(
-        self,
-        x: Tensor,
-        out_trans: bool,
-        in_trans: bool
-    ) -> Tensor:
-        """Forward pass through C with W_eff = C + alpha * A @ B written into C.
-
-        W_eff is composed digitally, written into tile_c for one forward pass,
-        and the C weights are restored afterwards. forward_inject() uses
-        _forward_inject_analog_unified() instead.
-        """
-        # get_weights() materializes the full weight tensors
-        C_weights = self.tile_c.get_weights()[0]   # [d_size, x_size]
-        A_lr = self.tile_a.get_weights()[0]        # [d_size, rank]
-        B_lr = self.tile_b.get_weights()[0]        # [rank, x_size]
-
-        # Large intermediate tensor W_eff
-        W_eff = C_weights + self.effective_alpha * (A_lr @ B_lr)
-
-        # Set temporary weights and forward
-        original_weights = C_weights.clone()
-        self.tile_c.set_weights(W_eff)
-
-        try:
-            result = self.tile_c.forward(x, bias=False, in_trans=in_trans, out_trans=out_trans)
-        finally:
-            # Restore original weights
-            self.tile_c.set_weights(original_weights)
-
-        return result
-
-    def _forward_inject_analog_hybrid(self, x: Tensor) -> Tensor:
-        """Digital forward pass from the stored weights (deterministic).
-
-        Computes y = x @ (C^T + alpha * B^T @ A^T) without tile reads.
-        forward_inject() uses _forward_inject_analog_unified() instead.
-        """
-        # Get component weights directly
-        C_weights = self.tile_c.get_weights()[0]  # [d_size, x_size]
-        A_weights = self.tile_a.get_weights()[0][:, :self.rank]  # [d_size, rank]
-        B_weights = self.tile_b.get_weights()[0][:self.rank, :]  # [rank, x_size]
-
-        # Compute effective weight matrix: W_eff = C^T + alpha * B^T @ A^T
-        W_eff = C_weights.t() + self.effective_alpha * (B_weights.t() @ A_weights.t())
-
-        # Ensure same device as input
-        W_eff = W_eff.to(x.device)
-
-        # Forward pass: y = x @ W_eff
-        result = x @ W_eff  # [batch, x_size] @ [x_size, d_size] = [batch, d_size]
-
-        return result
 
     def _forward_inject_analog_unified(
         self,
@@ -1888,7 +1568,8 @@ class LRTTController:
             effective_te = int(math.ceil(self.transfer_every * self._last_m_batch))
         if effective_te <= 0:
             return False
-        rest_count = ((self.transfer_counter - self._last_m_batch) % effective_te) + self._last_m_batch
+        rest_count = (((self.transfer_counter - self._last_m_batch) % effective_te)
+                      + self._last_m_batch)
         return rest_count >= effective_te
 
     def reset_transfer_counter(self) -> None:
@@ -1921,25 +1602,16 @@ class LRTTController:
 
     def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
         """Load controller state from serialization."""
-        # The key 'forward_inject' is accepted for forward_inject_enabled
-        if 'forward_inject' in state_dict and 'forward_inject_enabled' not in state_dict:
-            state_dict['forward_inject_enabled'] = state_dict.pop('forward_inject')
-
         for key, value in state_dict.items():
             if hasattr(self, key):
                 setattr(self, key, value)
 
     def set_device(self, device: torch.device) -> None:
-        """Set device and clear buffers for reallocation.
+        """Set the device of the controller tensors.
 
         Args:
             device: Target device (CPU or CUDA)
         """
         self.device = torch.device(device)
-        # Clear buffers so they get reallocated on the new device
-        self._x_b_buffer = None
-        self._d_a_buffer = None
-        self._x_pad = None
-        self._d_pad = None
         # Clear transfer vectors (one-hot reading)
         self._transfer_vec_a = None

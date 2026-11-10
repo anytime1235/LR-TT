@@ -7,12 +7,13 @@
 # Tiki-Taka (ttv1) TPE study with a 6T1C auxiliary tile, asymmetry only
 # (r_AF = 1, r_noise = 0), QKVO trained.
 #
-# Study ttv1_6t1c_af1_qkvo, SIXT1C_N_TRIALS (default 50) trials. Its best trial
-# is the anchor of the af1nz0 sweeps of run_af_noise_tuned_sweep.sh (Fig. 6c,
-# Tiki-Taka hyperparameters tuned at r_AF = 1; Supp. Fig. S8).
+# Study ttv1_6t1c_af1_qkvo, N_TRIALS trials. Its best trial is the af1nz0
+# parameter set of the sweeps of run_af_noise_tuned_sweep.sh (Tiki-Taka
+# hyperparameters tuned at r_AF = 1).
 #
 # Device
-#   A (fast/aux)  LinearStepDevice with the 6T1C-calibrated asymmetry
+#   auxiliary (fast) tile
+#                 LinearStepDevice with the 6T1C-calibrated asymmetry
 #                   gamma_up   = -0.1678 * r_AF
 #                   gamma_down =  0.1410 * r_AF      (r_AF = 1 here)
 #                 step dw_min = 0.001981 * w_max_fast (6T1C step, about 1010
@@ -20,46 +21,48 @@
 #                 switches cycle-to-cycle noise and device-to-device variation
 #                 off, so the asymmetry is the only non-ideality. The 6T1C noise
 #                 is added in run_6t1c_full.sh.
-#   C (slow/core) ConstantStepDevice, 10 bit, w_max 1.0
+#   core (slow) tile
+#                 ConstantStepDevice, 10 bit, w_max 1.0
 #   At r_AF = 0 (and r_noise = 0) the LinearStep tile updates like a
 #   ConstantStep tile with the same dw_min.
 #
 # Search space (identical in run_6t1c_full.sh)
-#   fast_lr        log [0.01, 5.0]     pulse-count learning rate of the A tile
-#   w_max_fast     log [0.01, 10.0]    range and step of the A tile together
-#                                      (the level count stays the same); for a
-#                                      LinearStep tile it also sets where the
-#                                      asymmetric slope acts
+#   fast_lr        log [0.01, 5.0]     pulse-count learning rate of the
+#                                      auxiliary tile
+#   w_max_fast     log [0.01, 10.0]    range and step of the auxiliary tile
+#                                      together (the level count stays the
+#                                      same); for a LinearStep tile it also
+#                                      sets where the asymmetric slope acts
 #   transfer_lr    log [0.005, 5.0]
 #   classifier_lr  log [0.001, 0.004]  (ln_lr tied); acts on the digital head
 #                                      and LayerNorm only
 #   transfer_every 1 (not searched)
 #   analog_lr      pinned; inert for ttv1, kept > 0 (lr == 0.0 marks a frozen
 #                  tile, which holds the FFN tiles still)
-#   Trial 0 starts from the best trial of ttv1_flr_qkvo (ConstantStep A tile;
-#   run_allanalog_flr.sh) with w_max_fast 1.0.
+#   Trial 0 starts from the best trial of ttv1_flr_qkvo (ConstantStep auxiliary
+#   tile; run_allanalog_flr.sh) with w_max_fast 1.0.
 #
-# All other settings are TTV1_COMMON (sweep_common.sh) with only the fast-tile
-# device replaced by linear_step: IO 8 bit / out_noise 0.04 / AbsMax /
-# Iterative, --target-layers all_train_attention, gamma 0, desired_bl 31,
-# 5 epochs, patience 2, batch 48, seed 42, warmup_ratio 0.039566,
-# min_lr_rate 0.0.
+# All other settings: --target-layers all_train_attention (this launcher) and
+# TTV1_COMMON (sweep_common.sh) with only the fast-tile device replaced by
+# linear_step: IO 8 bit / out_noise 0.04 / AbsMax / Iterative, gamma 0,
+# desired_bl 31, 5 epochs, patience 2, batch 48, seed 42, warmup_ratio
+# 0.039566, min_lr_rate 0.0.
 #
 # usage:  GPU=0 bash run_6t1c_af1.sh
-# Output: $RESULTS_ROOT/tiki_6t1c_af1_20260806/ (db/, af1/)
+# Output: $RESULTS_ROOT/tiki_6t1c_af1/ (db/, af1/)
 # ============================================================================
 set -uo pipefail
 
 source "$(dirname "$0")/sweep_common.sh"
 
-BASE="$RESULTS/tiki_6t1c_af1_20260806"
+BASE="$RESULTS/tiki_6t1c_af1"
 GPU="${GPU:-0}"
-NT="${SIXT1C_N_TRIALS:-50}"
+NT="$N_TRIALS"
 
 AF_RATIO=1.0          # 6T1C asymmetry
 LS_NOISE=0.0          # asymmetry only; the 6T1C noise is run_6t1c_full.sh
 
-# trial 0: best trial of ttv1_flr_qkvo (ConstantStep A tile)
+# trial 0: best trial of ttv1_flr_qkvo (ConstantStep auxiliary tile)
 A_FLR=1.4449830545981817
 A_TLR=0.008554780925054559
 A_CLR=0.002362382049063794
@@ -80,7 +83,7 @@ mkdir -p "$BASE/db"
 cd "$PAPER"
 
 OUT="$BASE/af1"; mkdir -p "$OUT"
-echo "=== GPU$GPU  6T1C A tile, AF ratio $AF_RATIO, noise $LS_NOISE, C=ConstantStep10b, $NT trials -> $OUT ==="
+echo "=== GPU$GPU  6T1C auxiliary tile, AF ratio $AF_RATIO, noise $LS_NOISE, core ConstantStep 10 bit, $NT trials -> $OUT ==="
 CUDA_VISIBLE_DEVICES=$GPU HF_HUB_DISABLE_XET=1 \
   "$PYTHON" paper_experiment.py $COMMON_6T1C \
     --target-layers all_train_attention \

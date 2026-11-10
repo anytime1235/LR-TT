@@ -17,9 +17,9 @@ Optimizer: Adam with betas (0, 0.999). Training (with gradient scaling) and
 evaluation run under fp16 autocast.
 
 Usage:
-    python optuna_bert_squad_digital_lora.py --n-trials 10 --lora-target qkvo
-    python optuna_bert_squad_digital_lora.py --n-trials 10 --lora-target ffn
-    python optuna_bert_squad_digital_lora.py --n-trials 10 --lora-target all
+    python optuna_bert_squad_digital_lora.py --lora-target qkvo
+    python optuna_bert_squad_digital_lora.py --lora-target ffn
+    python optuna_bert_squad_digital_lora.py --lora-target all
 """
 
 import os
@@ -426,7 +426,7 @@ def main():
     parser.add_argument("--lora-target", type=str, required=True, choices=["qkvo", "ffn", "all"],
                         help="Sublayers that receive LoRA adapters")
     parser.add_argument("--n-trials", type=int, default=10,
-                        help="Number of trials to run (default: 10)")
+                        help="Number of trials to run")
     parser.add_argument("--study-name", type=str, default=None,
                         help="Study name (default: derived from batch size, rank, alpha and target)")
     parser.add_argument("--rank", type=int, default=LORA_RANK,

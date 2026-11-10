@@ -5,20 +5,21 @@
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 # ============================================================================
 # Tiki-Taka (ttv1) TPE studies with fast_lr searched, QKVO or FFN trained, all
-# 72 encoder linear layers on analog tiles (Fig. 5g, Tiki-Taka hyperparameters;
-# Fig. 6a, Tiki-Taka FFN).
+# 72 encoder linear layers on analog tiles (Tiki-Taka hyperparameters of the
+# core-bit sweep; Tiki-Taka FFN baseline of the mapped-layer comparison).
 #
 # qkvo  --target-layers all_train_attention  (QKVO trains, FFN frozen on analog)
 #       study ttv1_flr_qkvo; its best trial is the Tiki-Taka setting of
-#       run_bitseed.sh (Fig. 5g) and trial 0 of run_auxbit10_anchor87.sh,
+#       run_bitseed.sh and trial 0 of run_auxbit_10.sh,
 #       run_all_flr.sh, run_6t1c_af1.sh and run_6t1c_full.sh.
 # ffn   --target-layers all_train_ffn        (FFN trains, QKVO frozen on analog)
-#       study ttv1_flr_ffn (Fig. 6a, Tiki-Taka FFN).
+#       study ttv1_flr_ffn; its best trial is the Tiki-Taka FFN baseline of the
+#       mapped-layer comparison.
 #
 # Auxiliary and core tile 10 bit, w_max 1.0 (w_max_fast is not searched).
-# Search space (TTV1_SEARCH of sweep_common.sh), N_TRIALS (default 50) trials
-# per study:
-#     fast_lr        log [0.001, 10.0]   pulse-count learning rate of the A tile
+# Search space (TTV1_SEARCH of sweep_common.sh), N_TRIALS trials per study:
+#     fast_lr        log [0.001, 10.0]   pulse-count learning rate of the
+#                                        auxiliary tile
 #     transfer_lr    log [0.005, 0.5]
 #     classifier_lr  log [0.001, 0.008]  (ln_lr tied)
 #     transfer_every categorical {1, 2, 3, 6}
@@ -28,12 +29,12 @@
 #
 # usage:  GPU=0 bash run_allanalog_flr.sh            # qkvo, then ffn
 #         GPU=1 bash run_allanalog_flr.sh ffn        # one condition
-# Output: $RESULTS_ROOT/tiki_allanalog_flr_20260802/ (db/, qkvo/, ffn/)
+# Output: $RESULTS_ROOT/tiki_allanalog_flr/ (db/, qkvo/, ffn/)
 # ============================================================================
 set -uo pipefail
 source "$(dirname "$0")/sweep_common.sh"
 
-BASE="$RESULTS/tiki_allanalog_flr_20260802"
+BASE="$RESULTS/tiki_allanalog_flr"
 GPU="${GPU:-0}"
 CONDITIONS="${1:-qkvo ffn}"
 mkdir -p "$BASE/db"
@@ -49,7 +50,8 @@ run_study() {
       --n-bits 10 --n-bits-slow 10 --w-max 1.0 \
       --study-name "ttv1_flr_${NAME}" --db-dir "$BASE/db" \
       --output-dir "$OUT" > "$OUT/run.log" 2>&1 < /dev/null
-  echo "=== [$(date '+%F %T')] DONE  flr_$NAME (exit $?)"
+  local RC=$?
+  echo "=== [$(date '+%F %T')] DONE  flr_$NAME (exit $RC)"
 }
 
 for C in $CONDITIONS; do

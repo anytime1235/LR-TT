@@ -4,21 +4,23 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 # ============================================================================
-# TPE search for the direct-SGD baseline (single_rpu, one analog tile per layer),
-# 10 bit, QKVO trained on the all_train_attention substrate.
+# TPE search for the direct-SGD baseline (single_rpu: pulsed SGD on the weight
+# tiles, no auxiliary tile), 10 bit, QKVO trained on the all_train_attention
+# substrate.
 #
-# Study sgd_10b_allanalog_qkvo, N_TRIALS (default 50) trials. Its best trial
-# sets the direct-SGD hyperparameters of run_bitseed.sh (Fig. 5g, Single RPU).
+# Study sgd_10b_allanalog_qkvo, N_TRIALS trials. Its best trial sets the
+# direct-SGD hyperparameters of run_bitseed.sh (Single RPU curve of the
+# core-bit sweep).
 #
 # Search space
-#   analog_lr      log [0.002, 1.0]    the pulse-count learning rate of the tile
+#   analog_lr      log [0.002, 1.0]    pulse-count learning rate of the weight tiles
 #   classifier_lr  log [0.0005, 0.02]  (ln_lr tied)
 #   Trial 0: analog_lr 0.016, classifier_lr 0.003.
 # single_rpu builds a SingleRPUConfig without TransferCompound, so there is no
-# fast_lr and analog_lr acts on the tile directly. transfer_lr and
+# fast_lr and analog_lr acts on the weight tiles directly. transfer_lr and
 # transfer_every are searched only for ttv1 in paper_experiment.py.
 #
-# w_max is +-1.0: the single tile holds the pretrained BERT weights (mapped with
+# w_max is +-1.0: the weight tiles hold the pretrained BERT weights (mapped with
 # weight_scaling_omega 1.0). With --n-bits 10 this gives dw_min 1.953e-3, the
 # step of the core tile in the ttv1 studies.
 #
@@ -29,7 +31,7 @@
 # batch 48, seed 42, warmup_ratio 0.039566, min_lr_rate 0.0.
 #
 # usage:  GPU=0 bash run_directsgd.sh               # BITS (default 10) sets --n-bits
-# Output: $RESULTS_ROOT/directsgd_allanalog_20260802/ (db/, sgd10b_tpe/)
+# Output: $RESULTS_ROOT/directsgd_allanalog/ (db/, sgd10b_tpe/)
 # ============================================================================
 set -uo pipefail
 PYTHON="${PYTHON:-python3}"
@@ -39,7 +41,7 @@ N_TRIALS="${N_TRIALS:-50}"
 WARMUP_RATIO=0.039566
 MIN_LR_RATE=0.0
 
-BASE="$RESULTS/directsgd_allanalog_20260802"
+BASE="$RESULTS/directsgd_allanalog"
 GPU="${GPU:-0}"
 BITS="${BITS:-10}"
 STUDY="sgd_${BITS}b_allanalog_qkvo"
@@ -68,5 +70,6 @@ CUDA_VISIBLE_DEVICES=$GPU HF_HUB_DISABLE_XET=1 \
     --n-trials "$N_TRIALS" --tpe-startup-trials 10 \
     --study-name "$STUDY" --db-dir "$BASE/db" \
     --output-dir "$OUT" >> "$OUT/run.log" 2>&1 < /dev/null
-echo "=== [$(date '+%F %T')] DONE direct-SGD ${BITS}b (exit $?)"
+RC=$?
+echo "=== [$(date '+%F %T')] DONE direct-SGD ${BITS}b (exit $RC)"
 echo "settings: grep -a '\[SPACE\]\|\[ANCHOR\]\|Trains analog\|IO\[forward' $OUT/run.log"

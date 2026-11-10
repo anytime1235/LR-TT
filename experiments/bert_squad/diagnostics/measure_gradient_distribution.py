@@ -17,7 +17,7 @@ Outputs (in --out-dir): grad_histograms.npz (per-layer histograms),
 grad_summary.csv (summary statistics every 50 steps), grad_raw_samples.npz
 (raw gradient elements of the first 5 steps, at most 100k per tensor) and
 grad_pdf_log_all.png (probability density of log10|g| per sublayer type,
-pooled over the 12 layers; Fig. 5c).
+pooled over the 12 layers).
 """
 import os
 import sys
@@ -45,7 +45,7 @@ from paper_experiment import (
 
 # -- Config --
 SEED = 42
-BATCH_SIZES = [16, 8]  # tried in order; a CUDA error at one batch size starts the epoch at the next
+BATCH_SIZE = 16
 ANALOG_LR = 0.0357
 CLASSIFIER_LR = 0.00076
 LN_LR = 0.00076
@@ -94,7 +94,7 @@ args = argparse.Namespace(
     seed=SEED,
     model="bert-base-uncased",
     task="squad_v1.1",
-    batch_size=BATCH_SIZES[0],
+    batch_size=BATCH_SIZE,
     grad_accum_steps=1,
     epochs=1,
     max_steps=0,
@@ -124,7 +124,6 @@ args = argparse.Namespace(
     n_reads_per_transfer=None,
     with_reset_prob=None,
     transfer_bl=None,
-    ttv1_mode=None,
     ttv1_fast_pulse_type=None,
     ttv1_transfer_pulse_type=None,
     n_bits_slow=None,
@@ -161,7 +160,7 @@ paper_experiment.TARGET_LAYERS = "all"
 print("\n=== Creating model (ideal, all layers, IO perfect) ===")
 model, rpu_config = create_model(args, device_str=str(device))
 
-# -- Data (loaded later after batch size determined) --
+# -- Data (loaded in run_epoch) --
 tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
 
 # -- Optimizer (fixed LR, no scheduler) --
@@ -260,11 +259,9 @@ for name, module in model.named_modules():
             hooks.append(module.register_full_backward_hook(make_bwd_hook(name)))
 print(f"  Registered {len(hooks)} hooks (all 72 layers: Q/K/V/O/FFN1/FFN2 x 12)")
 
-# -- Training loop; after a CUDA error the epoch starts at the next entry of BATCH_SIZES --
-import gc
-
+# -- Training loop (one epoch) --
 def run_epoch(batch_size):
-    """Attempt 1 epoch with given batch_size. Returns (step, success)."""
+    """Run one epoch with the given batch size. Returns the number of steps."""
     global grad_histograms, grad_summary, grad_raw_samples, grad_step_counts
 
     print(f"\n=== Loading data (batch_size={batch_size}) ===")
@@ -293,28 +290,17 @@ def run_epoch(batch_size):
             break
         current_step[0] = step
 
-        try:
-            input_ids = batch['input_ids'].to(device)
-            attention_mask = batch['attention_mask'].to(device)
-            start_positions = batch['start_positions'].to(device)
-            end_positions = batch['end_positions'].to(device)
+        input_ids = batch['input_ids'].to(device)
+        attention_mask = batch['attention_mask'].to(device)
+        start_positions = batch['start_positions'].to(device)
+        end_positions = batch['end_positions'].to(device)
 
-            outputs = model(input_ids=input_ids, attention_mask=attention_mask,
-                            start_positions=start_positions, end_positions=end_positions)
-            loss = outputs.loss
-            loss.backward()
-            optimizer.step()
-            optimizer.zero_grad()
-
-        except RuntimeError as e:
-            err_msg = str(e).lower()
-            if "out of memory" in err_msg or "caching" in err_msg or "nvml" in err_msg or "cuda" in err_msg:
-                print(f"\n  CUDA error at step {step} with batch_size={batch_size}: {str(e)[:100]}")
-                torch.cuda.empty_cache()
-                gc.collect()
-                optimizer.zero_grad()
-                return step, False
-            raise
+        outputs = model(input_ids=input_ids, attention_mask=attention_mask,
+                        start_positions=start_positions, end_positions=end_positions)
+        loss = outputs.loss
+        loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
 
         if step % 100 == 0:
             elapsed = time.time() - start_time
@@ -323,29 +309,10 @@ def run_epoch(batch_size):
 
     elapsed = time.time() - start_time
     print(f"  Completed {step} steps in {elapsed:.0f}s")
-    return step, True
+    return step
 
-# Try batch sizes in order
-used_batch_size = None
-step = 0
-for bs in BATCH_SIZES:
-    print(f"\n{'='*60}")
-    print(f"  Trying batch_size={bs}")
-    print(f"{'='*60}")
-    step, success = run_epoch(bs)
-    if success:
-        used_batch_size = bs
-        break
-    else:
-        print(f"  Moving to the next batch size ...")
-        torch.cuda.empty_cache()
-        gc.collect()
-
-if used_batch_size is None:
-    print("ERROR: CUDA error at every batch size in BATCH_SIZES. Aborting.")
-    sys.exit(1)
-
-print(f"\n  Successfully completed with batch_size={used_batch_size}")
+step = run_epoch(BATCH_SIZE)
+print(f"\n  Completed one epoch with batch_size={BATCH_SIZE}")
 
 for h in hooks:
     h.remove()
@@ -416,7 +383,7 @@ for name, counts in grad_histograms.items():
     pooled_hist[sub] += counts
     pooled_total[sub] += counts.sum()
 
-# -- Plot: log|g| PDF of all sublayer types (from accumulated histograms; Fig. 5c) --
+# -- Plot: log|g| PDF of all sublayer types (from accumulated histograms) --
 fig, ax = plt.subplots(figsize=(14, 8))
 for sub in sublayer_types:
     if sub not in pooled_hist: continue

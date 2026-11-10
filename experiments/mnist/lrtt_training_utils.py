@@ -11,8 +11,6 @@
   optimizer learning rate (called at the start of every epoch)
 - ``reinit_b_gaussian``: draws the initial B from a Gaussian distribution
   (called once right after model construction)
-
-See README.md, "Common training setting".
 """
 
 import os
@@ -27,17 +25,17 @@ from aihwkit.nn import AnalogSequential
 
 
 def get_lrtt_tiles(model: AnalogSequential) -> Dict[str, Any]:
-    """Extract LRTT tiles from model.
+    """Extract the LR-TT tiles of a model.
 
     Args:
         model: AnalogSequential model
 
     Returns:
-        Dict mapping layer names to their LRTT tile objects
+        Dict mapping layer names to their LR-TT tile objects
     """
     tiles = {}
     for name, module in model.named_modules():
-        # Check for analog_module (LRTT uses this instead of analog_tile)
+        # Check for analog_module (LR-TT uses this instead of analog_tile)
         if hasattr(module, 'analog_module'):
             tile = module.analog_module
             if hasattr(tile, 'controller') and hasattr(tile, 'get_lrtt_component_weights'):
@@ -46,14 +44,14 @@ def get_lrtt_tiles(model: AnalogSequential) -> Dict[str, Any]:
 
 
 def sync_fast_lr(model: nn.Module, lr: float) -> None:
-    """Set the A/B update learning rate of every LRTT tile to ``lr``.
+    """Set the A/B update learning rate of every LR-TT tile to ``lr``.
 
     The controller updates A and B with its ``fast_lr``. The MNIST scripts use
     the scheduled SGD learning rate (StepLR, halved every 10 epochs) as the
     A/B update rate and call this at the start of every epoch.
 
     Args:
-        model: Model containing LRTT tiles
+        model: Model containing LR-TT tiles
         lr: Current optimizer learning rate
     """
     for tile in get_lrtt_tiles(model).values():
@@ -67,7 +65,7 @@ def reinit_b_gaussian(model: nn.Module, reinit_gain: float) -> None:
     after model construction; A is zero, so the initial product A @ B stays zero.
 
     Args:
-        model: Model containing LRTT tiles
+        model: Model containing LR-TT tiles
         reinit_gain: Gain of the Gaussian initialization
     """
     with torch.no_grad():

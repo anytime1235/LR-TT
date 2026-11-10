@@ -15,9 +15,9 @@ Settings shared with the LR-TT studies:
 Optimizer: AdamW with betas (0, 0.999) and weight decay 0, i.e. Adam with beta1 = 0.
 
 Usage:
-    python optuna_bert_squad_digital.py --n-trials 10 --lora-target qkvo
-    python optuna_bert_squad_digital.py --n-trials 10 --lora-target ffn
-    python optuna_bert_squad_digital.py --n-trials 10 --lora-target all
+    python optuna_bert_squad_digital.py --lora-target qkvo
+    python optuna_bert_squad_digital.py --lora-target ffn
+    python optuna_bert_squad_digital.py --lora-target all
 """
 
 import os
@@ -453,7 +453,7 @@ def main():
         description="Optuna learning-rate search for digital full fine-tuning of BERT-base "
                     "on SQuAD v1.1 (journal: ./results/optuna_bert_squad_digital/<study>.log)")
     parser.add_argument('--n-trials', type=int, default=10,
-                        help='Number of trials to run (default: 10)')
+                        help='Number of trials to run')
     parser.add_argument('--lora-target', type=str, default='qkvo',
                         choices=['qkvo', 'ffn', 'all'],
                         help='Fine-tuned sublayers (default: qkvo)')

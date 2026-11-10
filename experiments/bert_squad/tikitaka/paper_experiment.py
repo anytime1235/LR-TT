@@ -7,9 +7,9 @@
 
 """Experiment driver for the analog baselines: BERT-base fine-tuning on SQuAD v1.1.
 
-Methods: single_rpu (one analog tile per layer, direct SGD), ttv1 (Tiki-Taka v1,
-TransferCompound) and ideal (IdealDevice, FP32 weight update).
-Modes: fixed (one run), grid (Optuna GridSampler), tpe (Optuna TPE search).
+Methods: single_rpu (direct SGD on the weight tiles, no auxiliary tile), ttv1
+(Tiki-Taka v1, TransferCompound) and ideal (IdealDevice, FP32 weight update).
+Modes: fixed (one run), tpe (Optuna TPE search).
 
 Notes:
   - With --io-bits > 0 the TTv1 transfer read (transfer_forward) gets the same
@@ -376,11 +376,11 @@ def postprocess_squad_predictions(examples, features, all_start_logits, all_end_
 
 
 # ============================================================================
-# C-tile-only evaluation helpers (TTv1)
+# Core-tile-only (C-only) evaluation helpers (ttv1)
 # ============================================================================
 
 def zero_fast_tiles(model):
-    """Zero out A tile (hidden_weights_0) for C-only eval. Returns saved state."""
+    """Zero the auxiliary tile (hidden_weights_0) for the C-only eval. Returns saved state."""
     saved = {}
     for name, module in model.named_modules():
         if not isinstance(module, AnalogLinear):
@@ -396,7 +396,7 @@ def zero_fast_tiles(model):
 
 
 def restore_fast_tiles(model, saved):
-    """Restore previously saved A tile weights after C-only eval."""
+    """Restore the auxiliary-tile weights saved by zero_fast_tiles() after the C-only eval."""
     for name, module in model.named_modules():
         if not isinstance(module, AnalogLinear):
             continue
@@ -699,8 +699,6 @@ def _build_method_kwargs(args):
         kwargs["ls_noise_ratio"] = args.ls_noise_ratio
         kwargs["ls_gamma_up"] = args.ls_gamma_up
         kwargs["ls_gamma_down"] = args.ls_gamma_down
-        kwargs["ls_dw_min_std"] = args.ls_dw_min_std
-        kwargs["ls_dw_min_dtod"] = args.ls_dw_min_dtod
 
     elif args.method == "ttv1":
         kwargs["gamma"] = args.gamma
@@ -843,14 +841,17 @@ def train_fixed(args):
     effective_dw_min_fast = effective_dw_min
     if args.method == "ttv1" and args.w_max_fast is not None:
         effective_dw_min_fast = effective_dw_min * args.w_max_fast
-        # effective_dw_min comes from --n-bits (fast/aux tile); the slow/core
-        # tile is set by --n-bits-slow (see _build_method_kwargs,
+        # effective_dw_min comes from --dw-min or --n-bits (fast/aux tile); the
+        # slow/core tile is set by --n-bits-slow (see _build_method_kwargs,
         # kwargs["dw_min_slow"]), so each is printed from its own source.
+        _fast_res = ("--dw-min" if args.dw_min is not None
+                     else f"{args.n_bits}b" if args.n_bits is not None else "14b")
         _slow_bits = args.n_bits_slow if args.n_bits_slow is not None else args.n_bits
         _dw_slow = (dw_min_for_bits(_slow_bits) if _slow_bits is not None
                     else effective_dw_min)
-        print(f"Effective dw_min (slow/core, {_slow_bits}b, w_max=+-1.0): {_dw_slow:.6e}")
-        print(f"Effective dw_min (fast/aux, {args.n_bits}b, w_max=+-{args.w_max_fast:g}): "
+        _slow_res = f"{_slow_bits}b" if _slow_bits is not None else _fast_res
+        print(f"Effective dw_min (slow/core, {_slow_res}, w_max=+-1.0): {_dw_slow:.6e}")
+        print(f"Effective dw_min (fast/aux, {_fast_res}, w_max=+-{args.w_max_fast:g}): "
               f"{effective_dw_min_fast:.6e}")
     else:
         print(f"Effective dw_min: {effective_dw_min:.6e}")
@@ -927,7 +928,7 @@ def train_fixed(args):
             print(f"Initial C-only F1: {f1_c:.2f}, EM: {em_c:.2f}")
     else:
         f1, em = 0.0, 0.0
-        print(f"\n[TEST MODE] Skipping initial eval (max_steps={args.max_steps})")
+        print(f"\n[short run] Skipping initial eval (max_steps={args.max_steps})")
 
     # Training loop
     print("\n=== Training ===")
@@ -1179,105 +1180,18 @@ def train_fixed(args):
 
 
 # ============================================================================
-# Grid / TPE mode
+# TPE mode
 # ============================================================================
-
-def build_method_grid(args):
-    """Build grid search space for Optuna GridSampler. Only method-relevant params."""
-    if args.method == "single_rpu":
-        return {
-            "pulse_type": ["stochastic", "deterministic", "mean_count",
-                           "none_with_device"],
-            "desired_bl": [31, 100],
-        }
-    elif args.method == "ttv1":
-        return {
-            "gamma": [0.0, 0.1],
-            "transfer_every": [1, 24, 2400],
-            "units_in_mbatch": ["true", "false"],
-        }
-    elif args.method == "ideal":
-        return {}
-    return {}
-
-
-def train_grid(args):
-    """Grid search mode using Optuna GridSampler."""
-    import optuna
-
-    space = build_method_grid(args)
-    if not space:
-        print("No grid params for this method, running single fixed trial.")
-        return train_fixed(args)
-
-    # Compute total grid size
-    from itertools import product as iterproduct
-    grid_size = 1
-    for v in space.values():
-        grid_size *= len(v)
-    n_trials = args.n_trials if args.n_trials > 0 else grid_size
-
-    sampler = optuna.samplers.GridSampler(space)
-    study_name = args.study_name or f"paper_{args.method}_grid"
-    storage = None
-    if args.db_dir:
-        os.makedirs(args.db_dir, exist_ok=True)
-        storage = f"sqlite:///{os.path.join(args.db_dir, study_name)}.db"
-
-    study = optuna.create_study(
-        study_name=study_name,
-        sampler=sampler,
-        direction="maximize",
-        storage=storage,
-        load_if_exists=True,
-    )
-
-    def objective(trial):
-        # Sample params from grid
-        trial_args = argparse.Namespace(**vars(args))
-
-        if args.method == "single_rpu":
-            trial_args.pulse_type = trial.suggest_categorical("pulse_type", space["pulse_type"])
-            trial_args.desired_bl = trial.suggest_categorical("desired_bl", space["desired_bl"])
-        elif args.method == "ttv1":
-            trial_args.gamma = trial.suggest_categorical("gamma", space["gamma"])
-            trial_args.transfer_every = trial.suggest_categorical("transfer_every", space["transfer_every"])
-            trial_args.units_in_mbatch = trial.suggest_categorical("units_in_mbatch", space["units_in_mbatch"])
-
-        # Unique output dir per trial
-        trial_dir = os.path.join(args.output_dir, f"trial_{trial.number:04d}")
-        trial_args.output_dir = trial_dir
-
-        try:
-            f1 = train_fixed(trial_args)
-        except Exception as e:
-            print(f"Trial {trial.number} failed: {e}")
-            raise optuna.TrialPruned()
-        finally:
-            # Cleanup between trials
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-        return f1
-
-    study.optimize(objective, n_trials=n_trials)
-
-    print(f"\nBest trial: {study.best_trial.number}")
-    print(f"Best F1: {study.best_value:.2f}")
-    print(f"Best params: {study.best_params}")
-
 
 def train_tpe(args):
     """TPE search anchored on the passed-in hyperparameters.
 
-    The CLI values are the per-target best-known starting point (trial 0). Bands
-    come from --alr-range/--clr-range/--tlr-range/--te-choices/--flr-range/
-    --wmf-range, or else from the anchor (analog_lr/classifier_lr in [x/3, 3x] log,
-    transfer_lr in [x/10, min(1, 10x)], transfer_every over {0.25,0.5,1,2,4}x);
-    fast_lr and w_max_fast are swept only with a range, ttv1 only. gamma /
-    with_reset_prob / device / bits / IO are not searched. MedianPruner stops weak
-    trials.
+    The CLI values are the starting point (trial 0). Bands come from
+    --alr-range/--clr-range/--tlr-range/--te-choices/--flr-range/--wmf-range, or
+    else from the anchor (analog_lr/classifier_lr in [x/3, 3x] log, transfer_lr in
+    [x/10, min(1, 10x)], transfer_every over {0.25,0.5,1,2,4}x); fast_lr and
+    w_max_fast are swept only with a range, ttv1 only. gamma / with_reset_prob /
+    device / bits / IO are not searched. MedianPruner stops weak trials.
     """
     import optuna
 
@@ -1288,8 +1202,8 @@ def train_tpe(args):
         storage = f"sqlite:///{os.path.join(args.db_dir, study_name)}.db"
 
     # TPESampler defaults to n_startup_trials=10 (10 random trials before the TPE
-    # model engages). For short runs (n_trials ~10-20) that leaves the search
-    # entirely or mostly random, so allow lowering it. Default None = stock behaviour.
+    # model engages). In a short study that leaves most of the search random, so
+    # it can be lowered. Default None = stock behavior.
     tpe_kwargs = {}
     if getattr(args, "tpe_startup_trials", None) is not None:
         tpe_kwargs["n_startup_trials"] = args.tpe_startup_trials
@@ -1338,26 +1252,27 @@ def train_tpe(args):
             te0 = int(round(args.transfer_every))
             te_choices = sorted({max(1, int(round(te0 * m))) for m in (0.25, 0.5, 1, 2, 4)})
 
-    # w_max_fast: the aux/fast tile's weight range. Level count stays 2**n_bits, so
-    # sweeping this sweeps dw_min_fast = (2/2**n_bits) * w_max_fast - the LRTT A/B
-    # (multilevel, dw_min) parameterisation with n_bits playing multilevel's role.
-    # Swept only with --wmf-range; otherwise the fast tile keeps --w-max-fast
-    # (+-1.0 when unset).
+    # w_max_fast: the weight range of the auxiliary (fast) tile. Its step scales
+    # with it (dw_min_fast = dw_min * w_max_fast), so the level count stays fixed
+    # and sweeping w_max_fast sweeps dw_min_fast: the (multilevel, dw_min)
+    # parameterization of the LR-TT A/B tiles, with n_bits in the role of
+    # multilevel. Swept only with --wmf-range; otherwise the fast tile keeps
+    # --w-max-fast (+-1.0 when unset).
     sweep_wmf = args.method == "ttv1" and args.wmf_range is not None
     if sweep_wmf:
         wmf_lo, wmf_hi = sorted(args.wmf_range)
 
-    # fast_lr is the A/aux tile's SGD learning rate: the TransferCompound uses it
-    # in place of the optimizer LR whenever fast_lr > 0 (aihwkit default 1.0), so
-    # --analog-lr does not reach a TransferCompound tile and fast_lr is the knob
-    # that tunes the aux tile's step size.
+    # fast_lr is the pulse-count learning rate of the auxiliary tile: the
+    # TransferCompound uses it in place of the optimizer LR whenever fast_lr > 0
+    # (aihwkit default 1.0), so --analog-lr does not reach a TransferCompound tile
+    # and fast_lr sets the step size of the auxiliary tile.
     sweep_flr = args.method == "ttv1" and args.flr_range is not None
     if sweep_flr:
         flr_lo, flr_hi = sorted(args.flr_range)
 
-    # Enqueue the best-known HP as the very first trial (only on a fresh study).
-    # Optuna rejects an enqueued value outside the distribution, so clamp the
-    # anchor into the band and snap transfer_every to the nearest offered choice.
+    # Enqueue the CLI values as the first trial (only on a fresh study), with the
+    # anchor clamped into the band and transfer_every snapped to the nearest
+    # offered choice, so that trial 0 lies inside the search space.
     if len(study.trials) == 0:
         def _clamp(v, lo, hi, name):
             c = min(max(v, lo), hi)
@@ -1398,12 +1313,20 @@ def train_tpe(args):
         print(f"[SPACE] transfer_every categorical {te_choices}")
     if sweep_flr:
         print(f"[SPACE] fast_lr       log-uniform [{flr_lo:g}, {flr_hi:g}]  "
-              f"(the aux/A tile SGD LR; analog_lr cannot reach it)")
+              f"(pulse-count learning rate of the auxiliary tile, in place of analog_lr)")
     if sweep_wmf:
-        nb = args.n_bits if args.n_bits is not None else 14
+        # Step of the fast tile at w_max_fast = 1 (_build_method_kwargs,
+        # rpu_configs.build_ttv1_config): --dw-min, else 2 / 2**n_bits, else the
+        # 14-bit default.
+        if args.dw_min is not None:
+            dw_unit = args.dw_min
+        elif args.n_bits is not None:
+            dw_unit = dw_min_for_bits(args.n_bits)
+        else:
+            dw_unit = DW_MIN_14BIT
         print(f"[SPACE] w_max_fast    log-uniform [{wmf_lo:g}, {wmf_hi:g}]  "
-              f"(fast tile: {2 ** nb} levels fixed, dw_min_fast = {2 / 2 ** nb:g} * w_max_fast "
-              f"-> [{2 / 2 ** nb * wmf_lo:g}, {2 / 2 ** nb * wmf_hi:g}])")
+              f"(fast tile: {2 / dw_unit:.0f} levels fixed, dw_min_fast = {dw_unit:g} * w_max_fast "
+              f"-> [{dw_unit * wmf_lo:g}, {dw_unit * wmf_hi:g}])")
 
     def objective(trial):
         trial_args = argparse.Namespace(**vars(args))
@@ -1481,9 +1404,6 @@ def _save_config(args, rpu_config, effective_dw_min, num_training_steps):
         "io_perfect": (args.io_bits == 0),
         "io_res": io_res_from_bits(args.io_bits) if args.io_bits > 0 else None,
         "noise_management": args.noise_management,
-        # Fixed label; the configured bound management of every path is in
-        # io_resolved.
-        "bound_management": "none" if args.io_bits > 0 else "n/a",
         # Per-path IO, read back from the built config.
         "io_resolved": _resolved_io_dict(rpu_config),
         "learn_out_scaling": False,
@@ -1500,10 +1420,6 @@ def _save_config(args, rpu_config, effective_dw_min, num_training_steps):
             config["ls_noise_ratio"] = args.ls_noise_ratio
             config["ls_gamma_up"] = args.ls_gamma_up
             config["ls_gamma_down"] = args.ls_gamma_down
-            if args.ls_dw_min_std is not None:
-                config["ls_dw_min_std"] = args.ls_dw_min_std
-            if args.ls_dw_min_dtod is not None:
-                config["ls_dw_min_dtod"] = args.ls_dw_min_dtod
 
     if args.method == "ttv1":
         config["gamma"] = args.gamma
@@ -1515,13 +1431,12 @@ def _save_config(args, rpu_config, effective_dw_min, num_training_steps):
         config["n_reads_per_transfer"] = args.n_reads_per_transfer
         config["with_reset_prob"] = args.with_reset_prob
         config["transfer_bl"] = args.transfer_bl
-        config["ttv1_mode"] = args.ttv1_mode
         config["ttv1_fast_pulse_type"] = args.ttv1_fast_pulse_type
         config["ttv1_transfer_pulse_type"] = args.ttv1_transfer_pulse_type
         config["w_max_fast"] = args.w_max_fast
         # Fast-tile device. Recorded next to device_type_slow so that a 6T1C
-        # (linear_step) A tile is distinguishable from a constant_step one in
-        # config.json, together with the asymmetry and noise ratios that define
+        # (linear_step) auxiliary tile is distinguishable from a constant_step one
+        # in config.json, together with the asymmetry and noise ratios that define
         # the device.
         config["device_type"] = args.device_type
         if args.device_type != "constant_step":
@@ -1559,7 +1474,7 @@ def parse_args():
 
     # Mode
     parser.add_argument("--mode", type=str, default="fixed",
-                        choices=["fixed", "grid", "tpe"])
+                        choices=["fixed", "tpe"])
     parser.add_argument("--method", type=str, required=True,
                         choices=["single_rpu", "ttv1", "ideal"])
     parser.add_argument("--seed", type=int, default=42)
@@ -1587,26 +1502,32 @@ def parse_args():
     parser.add_argument("--min-lr-rate", type=float, default=0.5)
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--log-every", type=int, default=20)
-    parser.add_argument("--grad-accum-steps", type=int, default=1)
+    parser.add_argument("--grad-accum-steps", type=int, default=1,
+                        help="Micro-batches of --batch-size samples per optimizer step; "
+                             "the analog tiles are updated after every micro-batch "
+                             "(default: 1)")
     parser.add_argument("--patience", type=int, default=0,
                         help="Early-stopping patience in epochs (0 = disabled). "
                              "Stops a run/trial after N consecutive epochs without "
                              "best-F1 improvement.")
 
-    # SingleRPU
+    # Device, update and IO
     parser.add_argument("--pulse-type", type=str, default="stochastic",
                         choices=list(PULSE_TYPE_MAP.keys()))
     parser.add_argument("--desired-bl", type=int, default=31)
     parser.add_argument("--dw-min", type=float, default=None)
     parser.add_argument("--n-bits", type=int, default=None)
     parser.add_argument("--n-bits-slow", type=int, default=None,
-                        help="TTv1 slow tile bit-width (default: same as --n-bits)")
+                        help="Bit width of the ttv1 core (slow) tile (default: same as "
+                             "--n-bits)")
     parser.add_argument("--w-max", type=float, default=1.0,
-                        help="Device weight bound [-w_max, w_max]. Default 1.0. "
-                             "For single_rpu: sets tile w_max directly.")
+                        help="Weight bound [-w_max, w_max] of the single_rpu tile with "
+                             "--device-type constant_step. Default 1.0; the other device "
+                             "models and the ttv1 tiles use 1.0 (see --w-max-fast).")
     parser.add_argument("--omega", type=float, default=None,
-                        help="weight_scaling_omega. Default: 1.0 for w_max=1.0, "
-                             "0.0 for w_max<1.0 (disable scaling so raw weights go to tile).")
+                        help="weight_scaling_omega of the single_rpu tiles (ttv1 and "
+                             "ideal use 1.0). Default: 1.0 for w_max>=1.0, 0.0 for "
+                             "w_max<1.0 (raw weights on the tile).")
     parser.add_argument("--io-bits", type=int, default=0,
                         help="DAC/ADC bit precision of the forward, backward and "
                              "(ttv1) transfer-read IO. "
@@ -1643,14 +1564,11 @@ def parse_args():
     parser.add_argument("--with-reset-prob", type=float, default=None)
     parser.add_argument("--transfer-bl", type=int, default=None)
     parser.add_argument("--w-max-fast", type=float, default=None,
-                        help="TTv1 fast tile weight bound [-w_max_fast, w_max_fast]. "
-                             "The fast-tile step scales with it (dw_min * w_max_fast, "
-                             "i.e. 2*w_max_fast/2^n_bits with --n-bits), so the level "
-                             "count stays the same. The fast tile starts at 0.")
-
-    # TTv1 mode presets
-    parser.add_argument("--ttv1-mode", type=str, default=None,
-                        choices=["hidden_buffer", "residual_lane", "residual_lane_noreset"])
+                        help="Weight bound [-w_max_fast, w_max_fast] of the ttv1 "
+                             "auxiliary (fast) tile. Its step scales with it (dw_min * "
+                             "w_max_fast, i.e. 2*w_max_fast/2^n_bits with --n-bits), so "
+                             "the level count stays the same. The auxiliary tile starts "
+                             "at 0.")
 
     # TTv1 pulse controls
     parser.add_argument("--ttv1-fast-pulse-type", type=str, default=None,
@@ -1661,17 +1579,18 @@ def parse_args():
     # Device type (LinearStep support)
     parser.add_argument("--device-type", type=str, default="constant_step",
                         choices=["constant_step", "linear_step", "exp_step", "soft_bounds"],
-                        help="Analog device model: constant_step (ideal), linear_step (ECRAM/6T1C), exp_step (RRAM-ES), or soft_bounds (RRAM-HfO2)")
+                        help="Analog device model: constant_step (noise-free, default), "
+                             "linear_step, exp_step or soft_bounds (rpu_configs.py)")
     parser.add_argument("--ls-gamma-up-ratio", type=float, default=1.0,
-                        help="LinearStep gamma_up scale (1.0 = 6T1C measured -0.1678)")
+                        help="LinearStep gamma_up scale (1.0 = 6T1C-calibrated -0.1678)")
     parser.add_argument("--ls-gamma-down-ratio", type=float, default=1.0,
-                        help="LinearStep gamma_down scale (1.0 = 6T1C measured 0.1410)")
+                        help="LinearStep gamma_down scale (1.0 = 6T1C-calibrated 0.1410)")
     parser.add_argument("--ls-noise-ratio", type=float, default=0.0,
-                        help="LinearStep noise scale (0=noise-free, 1.0=6T1C measured)")
+                        help="LinearStep noise scale (0=noise-free, 1.0=6T1C-calibrated)")
     parser.add_argument("--ls-gamma-up", type=float, default=None,
-                        help="Absolute gamma_up value (overrides ratio mode). E.g. 0.1153 for EcRam")
+                        help="Absolute gamma_up value (overrides the ratio mode).")
     parser.add_argument("--ls-gamma-down", type=float, default=None,
-                        help="Absolute gamma_down value (overrides ratio mode). E.g. 0.5085 for EcRam")
+                        help="Absolute gamma_down value (overrides the ratio mode).")
     parser.add_argument("--ls-dw-min-std", type=float, default=None,
                         help="Override dw_min_std (cycle-to-cycle noise) of the ttv1 "
                              "LinearStep fast tile, in place of the --ls-noise-ratio scaling.")
@@ -1680,22 +1599,23 @@ def parse_args():
                              "LinearStep fast tile; the other dtod parameters keep their "
                              "--ls-noise-ratio scaling.")
 
-    # Slow tile device type (TTv1)
+    # Core (slow) tile device (ttv1)
     parser.add_argument("--device-type-slow", type=str, default="constant_step",
                         choices=["constant_step", "linear_step"],
-                        help="Slow tile device model (default: constant_step)")
+                        help="Device model of the ttv1 core (slow) tile (default: "
+                             "constant_step)")
     parser.add_argument("--ls-gamma-up-slow", type=float, default=None,
-                        help="Slow tile absolute gamma_up (LinearStep)")
+                        help="Absolute gamma_up of a LinearStep core (slow) tile")
     parser.add_argument("--ls-gamma-down-slow", type=float, default=None,
-                        help="Slow tile absolute gamma_down (LinearStep)")
+                        help="Absolute gamma_down of a LinearStep core (slow) tile")
     parser.add_argument("--ls-noise-ratio-slow", type=float, default=0.0,
-                        help="Slow tile noise scale (0=noise-free)")
+                        help="Noise scale of a LinearStep core (slow) tile (0=noise-free)")
 
     # Evaluation
     parser.add_argument("--eval-c-only", action=argparse.BooleanOptionalAction, default=True,
-                        help="Evaluate with C tile only (slow weights) in addition to A+C. "
-                             "Only applies to TTv1 with gamma>0. Default: enabled. "
-                             "Use --no-eval-c-only to disable.")
+                        help="Also evaluate with the core (C, slow) tile only, i.e. "
+                             "with the auxiliary tile zeroed. Only applies to ttv1 with "
+                             "gamma>0. Default: enabled. Use --no-eval-c-only to disable.")
 
     # Control
     parser.add_argument("--count-pulses", action="store_true")
@@ -1703,24 +1623,25 @@ def parse_args():
     # Diagnostics
     parser.add_argument("--diag-update-exact", action="store_true")
     parser.add_argument("--diag-steps", type=int, default=0,
-                        help="Record diagnostics for first N steps (0=all logged steps)")
+                        help="Record diagnostics for the first N optimizer steps "
+                             "(0 = every step)")
     parser.add_argument("--diag-at-steps", type=str, default=None,
                         help="Comma-separated list of specific steps to diagnose (e.g. 1,16,32)")
     parser.add_argument("--diag-layer-set", type=str, default=None,
                         help="Comma-separated encoder layer indices to diagnose (e.g. 0,5,11). Default: all layers.")
 
-    # Grid/TPE
+    # TPE
     parser.add_argument("--n-trials", type=int, default=0)
     parser.add_argument("--study-name", type=str, default=None)
     parser.add_argument("--db-dir", type=str, default=None)
     parser.add_argument("--tpe-startup-trials", type=int, default=None,
                         help="TPESampler n_startup_trials (random trials before the "
                              "TPE model engages). Default None = Optuna's default 10. "
-                             "A lower value (e.g. 4) suits studies of 10-20 trials.")
+                             "A lower value (e.g. 4) suits short studies.")
 
     # --- Explicit TPE search ranges (mode=tpe) ---------------------------------
     # Without these the band is derived from the anchor (alr/clr: anchor/3..anchor*3,
-    # transfer_lr: anchor/10..anchor*10, transfer_every: {0.25,0.5,1,2,4}x anchor),
+    # transfer_lr: anchor/10..min(1, anchor*10), transfer_every: {0.25,0.5,1,2,4}x anchor),
     # which ties how wide the search is to where it starts. Passing an explicit
     # range decouples the two: anchor = where trial 0 starts, range = how far it roams.
     parser.add_argument("--alr-range", type=float, nargs=2, default=None,
@@ -1739,22 +1660,22 @@ def parse_args():
     parser.add_argument("--flr-range", type=float, nargs=2, default=None,
                         metavar=("LO", "HI"),
                         help="Explicit fast_lr search range (log-uniform, ttv1 only). "
-                             "fast_lr is the aux/A tile's SGD learning rate: the "
-                             "TransferCompound uses it in place of the optimizer LR "
-                             "whenever fast_lr > 0 (aihwkit default 1.0), so "
+                             "fast_lr is the pulse-count learning rate of the auxiliary "
+                             "tile: the TransferCompound uses it in place of the optimizer "
+                             "LR whenever fast_lr > 0 (aihwkit default 1.0), so "
                              "--analog-lr does not act on the ttv1 tiles and fast_lr "
-                             "sets the aux tile's step size. "
+                             "sets the step size of the auxiliary tile. "
                              "Pin analog_lr with '--alr-range X X' when using this.")
     parser.add_argument("--wmf-range", type=float, nargs=2, default=None,
                         metavar=("LO", "HI"),
                         help="Explicit w_max_fast search range (log-uniform, ttv1 only). "
-                             "The fast/aux tile keeps 2**n_bits levels regardless of "
-                             "w_max_fast; the knob is the range, so dw_min_fast = "
-                             "(2/2**n_bits) * w_max_fast. Together with --n-bits this "
-                             "reproduces the LRTT A/B parameterisation "
+                             "The auxiliary (fast) tile keeps its level count (2**n_bits "
+                             "with --n-bits) for any w_max_fast; the knob is the range, "
+                             "so dw_min_fast = dw_min * w_max_fast. Together with "
+                             "--n-bits this reproduces the LR-TT A/B parameterization "
                              "w_max = 2**multilevel * dw_min / 2 (w_min = -w_max): "
                              "n_bits <-> multilevel, w_max_fast <-> w_max. "
-                             "Omit to leave the fast tile at the --w-max-fast value "
+                             "Omit to leave the auxiliary tile at the --w-max-fast value "
                              "(or +-1.0 when that is unset).")
 
     args = parser.parse_args()
@@ -1775,28 +1696,6 @@ def parse_args():
     # Default ln_lr to analog_lr if not specified
     if args.ln_lr is None:
         args.ln_lr = args.analog_lr
-
-    # TTv1 mode presets - apply defaults only where user didn't override
-    TTv1_PRESETS = {
-        "hidden_buffer":         {"gamma": 0.0, "with_reset_prob": 1.0,
-                                  "units_in_mbatch": "true", "transfer_every": 1.0,
-                                  "n_reads_per_transfer": 1, "fast_lr": 0.1,
-                                  "transfer_lr": 1.0},
-        "residual_lane":         {"gamma": 1.0, "with_reset_prob": 1.0,
-                                  "units_in_mbatch": "true", "transfer_every": 1.0,
-                                  "n_reads_per_transfer": 1, "fast_lr": 0.1,
-                                  "transfer_lr": 1.0},
-        "residual_lane_noreset": {"gamma": 1.0, "with_reset_prob": 0.0,
-                                  "units_in_mbatch": "true", "transfer_every": 1.0,
-                                  "n_reads_per_transfer": 1, "fast_lr": 0.1,
-                                  "transfer_lr": 1.0},
-    }
-
-    if args.ttv1_mode is not None and args.method == "ttv1":
-        preset = TTv1_PRESETS[args.ttv1_mode]
-        for key, value in preset.items():
-            if getattr(args, key) is None:
-                setattr(args, key, value)
 
     # Default gamma to 0.0 if still None
     if args.gamma is None:
@@ -1821,8 +1720,6 @@ def main():
 
     if args.mode == "fixed":
         train_fixed(args)
-    elif args.mode == "grid":
-        train_grid(args)
     elif args.mode == "tpe":
         train_tpe(args)
 

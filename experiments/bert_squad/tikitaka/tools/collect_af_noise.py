@@ -5,23 +5,24 @@
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 
 """Collect the asymmetry-scale (r_AF) and noise-scale (r_noise) sweep points
-of run_af_noise_tuned_sweep.sh into plottable tables (Fig. 6c, Supp. Fig. S8).
+of run_af_noise_tuned_sweep.sh into tables.
 
-One row per (curve, r_AF, r_noise). Each curve is the directory of one anchor,
-i.e. one set of frozen hyperparameters (the best trial of a TPE study):
+One row per (curve, r_AF, r_noise). Each curve is the directory of one parameter
+set (the best trial of a TPE study):
 
-  AF0nz0  tiki_af_noise_tuned_20260809/af0nz0
+  af0nz0  tiki_af_noise_tuned/af0nz0
           ttv1_auxbit10b_anchor87 (r_AF 0, r_noise 0)
-  AF1nz0  tiki_af_noise_tuned_20260809/af1nz0
+  af1nz0  tiki_af_noise_tuned/af1nz0
           ttv1_6t1c_af1_qkvo (r_AF 1, r_noise 0)
-  AF1nz1  tiki_af_noise_tuned_20260809/af1nz1
+  af1nz1  tiki_af_noise_tuned/af1nz1
           ttv1_6t1c_full_qkvo (r_AF 1, r_noise 1)
 
-Writes SWEEP.csv (one row per sweep point with F1, EM, the hyperparameters and
-the I/O settings of its config.json), epoch_metrics.csv (one row per evaluated
-epoch), PLOT1_af_axis.csv (best_f1 over r_AF at r_noise 0, one column per
-curve) and PLOT2_noise_axis.csv (best_f1 over r_noise at r_AF 1), and copies
-the PROVENANCE.txt of each anchor directory.
+Writes af_noise_sweep.csv (one row per sweep point with F1, EM, the
+hyperparameters and the I/O settings of its config.json), epoch_metrics.csv
+(one row per evaluated epoch), best_f1_vs_af.csv (best_f1 over r_AF at r_noise
+0, one column per curve) and best_f1_vs_noise.csv (best_f1 over r_noise at r_AF
+1), and copies the PROVENANCE.txt of each parameter-set directory as
+PROVENANCE_<set>.txt.
 
 Every point is a single 5-epoch run with --patience 0. best_f1 is the highest
 per-epoch F1 (used by the pivots), final_f1 the F1 after the last epoch;
@@ -44,18 +45,18 @@ PAPER = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "results"
 OUT = sys.argv[2] if len(sys.argv) > 2 else \
     os.path.join(PAPER, "exports", "ttv1_af_noise_sweeps")
 
-TUNED = f"{PAPER}/tiki_af_noise_tuned_20260809"
+TUNED = f"{PAPER}/tiki_af_noise_tuned"
 SOURCES = [
-    ("AF0nz0", f"{TUNED}/af0nz0"),
-    ("AF1nz0", f"{TUNED}/af1nz0"),
-    ("AF1nz1", f"{TUNED}/af1nz1"),
+    ("af0nz0", f"{TUNED}/af0nz0"),
+    ("af1nz0", f"{TUNED}/af1nz0"),
+    ("af1nz1", f"{TUNED}/af1nz1"),
 ]
-# curves of the PLOT*.csv pivots
-PLOT_CURVES = ("AF0nz0", "AF1nz0", "AF1nz1")
+# curves of the best_f1_vs_*.csv tables
+CURVES = ("af0nz0", "af1nz0", "af1nz1")
 
 HP = ("fast_lr", "transfer_lr", "transfer_every", "w_max_fast",
       "classifier_lr", "ln_lr", "analog_lr", "dw_min", "n_bits_slow",
-      "device_type", "device_type_slow", "target_layers", "patience", "epochs")
+      "device_type", "device_type_slow", "target_layers", "epochs")
 
 TAG = re.compile(r"^af([\dp]+)_nz([\dp]+)$")
 
@@ -115,7 +116,7 @@ if not rows:
 rows.sort(key=lambda r: (r["curve"], r["noise"], r["af"]))
 os.makedirs(OUT, exist_ok=True)
 
-with open(os.path.join(OUT, "SWEEP.csv"), "w", newline="") as f:
+with open(os.path.join(OUT, "af_noise_sweep.csv"), "w", newline="") as f:
     w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
     w.writeheader(); w.writerows(rows)
 if epochs:
@@ -126,11 +127,11 @@ if epochs:
 for curve, root in SOURCES:
     p = os.path.join(root, "PROVENANCE.txt")
     if os.path.exists(p):
-        shutil.copy(p, os.path.join(OUT, f"PROVENANCE_{curve.replace('@','_')}.txt"))
+        shutil.copy(p, os.path.join(OUT, f"PROVENANCE_{curve}.txt"))
 
-# --- plot-ready views: one file per plot, curves side by side ---------------
+# --- best_f1 tables: one file per axis, curves side by side ---
 def pivot(fixed_key, fixed_val, axis, fname):
-    curves = [c for c in PLOT_CURVES
+    curves = [c for c in CURVES
               if any(r["curve"] == c and r[fixed_key] == fixed_val
                      and r["best_f1"] is not None for r in rows)]
     xs = sorted({r[axis] for r in rows
@@ -149,8 +150,8 @@ def pivot(fixed_key, fixed_val, axis, fname):
             w.writerow(line)
     return curves, xs
 
-c1, x1 = pivot("noise", 0.0, "af", "PLOT1_af_axis.csv")
-c2, x2 = pivot("af", 1.0, "noise", "PLOT2_noise_axis.csv")
+c1, x1 = pivot("noise", 0.0, "af", "best_f1_vs_af.csv")
+c2, x2 = pivot("af", 1.0, "noise", "best_f1_vs_noise.csv")
 
 print(f"{'curve':<12}{'AF':>6}{'noise':>7}{'F1':>8}{'EM':>8}{'ep':>4}  ok")
 for r in rows:
@@ -158,6 +159,6 @@ for r in rows:
           f"{(r['best_f1'] or 0):>8.2f}{(r['best_em'] or 0):>8.2f}"
           f"{r['epochs_evaluated']:>4}  {'Y' if r['complete'] else 'n'}"
           + ("   <<< AXIS MISMATCH" if r["axis_mismatch"] else ""))
-print(f"\nplot 1 (x=AF, noise=0)    curves={c1}  x={x1}")
-print(f"plot 2 (x=noise, AF=1)    curves={c2}  x={x2}")
+print(f"\nbest_f1 vs r_AF (r_noise 0)    curves={c1}  x={x1}")
+print(f"best_f1 vs r_noise (r_AF 1)    curves={c2}  x={x2}")
 print(f"\n-> {OUT}")

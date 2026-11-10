@@ -4,8 +4,8 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 # ============================================================================
-# Weight-bit sweep for direct SGD and Tiki-Taka, seed 42 (Fig. 5g, Single RPU
-# and Tiki-Taka curves).
+# Weight-bit sweep for direct SGD and Tiki-Taka, seed 42 (Single RPU and
+# Tiki-Taka curves of the core-bit sweep).
 #
 #   phase 1  direct SGD (single_rpu)  --n-bits       6,7,8,9,10
 #   phase 2  Tiki-Taka (ttv1)         --n-bits-slow  6,7,8,9,10
@@ -17,8 +17,9 @@
 #
 #   direct SGD  best trial of run_directsgd.sh (study sgd_10b_allanalog_qkvo)
 #       analog_lr 0.00993747327721246   classifier_lr 0.00236681394122394
-#       (single_rpu has one tile: --n-bits sets its resolution and analog_lr
-#        is its pulse-count learning rate; there is no fast_lr)
+#       (single_rpu has no auxiliary tile: --n-bits sets the resolution of the
+#        weight tiles and analog_lr is their pulse-count learning rate; there
+#        is no fast_lr)
 #
 #   Tiki-Taka   best trial of run_allanalog_flr.sh (study ttv1_flr_qkvo)
 #       fast_lr 1.4449830545981817     transfer_lr 0.008554780925054559
@@ -47,15 +48,15 @@
 # usage:  bash run_bitseed.sh
 #         GPU=1 BIT_LIST="6 10" bash run_bitseed.sh   # BIT_LIST default 6 7 8 9 10
 #         (SEEDS sets the seeds, default 42)
-# Output: $RESULTS_ROOT/bitseed_20260803/sgd/b<BB>_s42/ and
-#         $RESULTS_ROOT/bitseed_20260803/ttv1/core<BB>_s42/
+# Output: $RESULTS_ROOT/bitseed/sgd/b<BB>_s42/ and
+#         $RESULTS_ROOT/bitseed/ttv1/core<BB>_s42/
 # ============================================================================
 set -uo pipefail
 
 PYTHON="${PYTHON:-python3}"
 PAPER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RESULTS="${RESULTS_ROOT:-$PAPER/results}"
-BASE="$RESULTS/bitseed_20260803"
+BASE="$RESULTS/bitseed"
 GPU="${GPU:-0}"
 
 BIT_LIST="${BIT_LIST:-6 7 8 9 10}"
@@ -94,11 +95,12 @@ for BITS in $BIT_LIST; do
         --n-bits "$BITS" \
         --analog-lr "$S_ALR" --classifier-lr "$S_CLR" --ln-lr "$S_CLR" \
         --output-dir "$OUT" > "$OUT/run.log" 2>&1 < /dev/null
-    echo "=== [$(date '+%F %T')] DONE  sgd ${BITS}b seed=$SEED (exit $?)"
+    RC=$?
+    echo "=== [$(date '+%F %T')] DONE  sgd ${BITS}b seed=$SEED (exit $RC)"
   done
 done
 
-echo "=== [$(date '+%F %T')] PHASE 2: TikiTaka (ttv1), core swept, aux ${AUX_BITS}b ==="
+echo "=== [$(date '+%F %T')] PHASE 2: Tiki-Taka (ttv1), core swept, aux ${AUX_BITS}b ==="
 for BITS in $BIT_LIST; do
   for SEED in $SEEDS; do
     OUT="$BASE/ttv1/core$(printf '%02d' "$BITS")_s${SEED}"; mkdir -p "$OUT"
@@ -113,7 +115,8 @@ for BITS in $BIT_LIST; do
         --analog-lr "$T_ALR" --classifier-lr "$T_CLR" --ln-lr "$T_CLR" \
         --fast-lr "$T_FLR" --transfer-lr "$T_TLR" --transfer-every "$T_TE" \
         --output-dir "$OUT" > "$OUT/run.log" 2>&1 < /dev/null
-    echo "=== [$(date '+%F %T')] DONE  ttv1 core=${BITS}b seed=$SEED (exit $?)"
+    RC=$?
+    echo "=== [$(date '+%F %T')] DONE  ttv1 core=${BITS}b seed=$SEED (exit $RC)"
   done
 done
 

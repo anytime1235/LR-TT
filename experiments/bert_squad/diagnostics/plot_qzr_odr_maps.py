@@ -3,18 +3,18 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 
-"""plot_qzr_odr_maps.py: QZR / ODR heat maps of Fig. 5a and 5b (1x2 layout).
+"""plot_qzr_odr_maps.py: QZR / ODR heat maps (1x2 layout).
 
 Panels:
   (a) QZR_nonzero heatmap (12 layer x 6 sublayer)
-  (b) ODR heatmap (log10 scale, 12x6)
+  (b) ODR heatmap (12x6)
 
-Input: metrics_paper_A_rootcause_summary.csv written by backward_diagnostics.py
+Input: qzr_odr_summary.csv written by backward_diagnostics.py
 (default --data-dir: ./results/backward_diagnostics, the default --out-dir of
 backward_diagnostics.py).
 
 Usage:
-  python plot_qzr_odr_maps.py [--data-dir DIR] [--out-dir DIR] [--run-tag v3]
+  python plot_qzr_odr_maps.py [--data-dir DIR] [--out-dir DIR] [--run-tag TAG]
 """
 
 import argparse
@@ -31,13 +31,12 @@ import matplotlib.pyplot as plt
 # ---------------------------------------------------------------------------
 parser = argparse.ArgumentParser(description="QZR / ODR maps - AIMC BERT-base")
 parser.add_argument("--data-dir", type=str, default="./results/backward_diagnostics",
-                    help="directory holding metrics_paper_A_rootcause_summary.csv "
+                    help="directory holding qzr_odr_summary.csv "
                          "(default: ./results/backward_diagnostics, the default "
                          "--out-dir of backward_diagnostics.py)")
 parser.add_argument("--out-dir", type=str, default="./results/qzr_odr_maps")
-parser.add_argument("--run-tag", type=str, default="v3",
-                    help="suffix of the output file names (default: v3, the "
-                         "default --run-tag of backward_diagnostics.py)")
+parser.add_argument("--run-tag", type=str, default="",
+                    help="suffix of the output file names (default: none)")
 args = parser.parse_args()
 
 DATA_DIR = args.data_dir
@@ -50,7 +49,7 @@ RUN_TAG = args.run_tag
 N_LAYERS = 12
 SUBLAYER_ORDER = ["Q", "K", "V", "O", "FFN1", "FFN2"]
 
-CSV_A_SUMMARY = os.path.join(DATA_DIR, "metrics_paper_A_rootcause_summary.csv")
+CSV_A_SUMMARY = os.path.join(DATA_DIR, "qzr_odr_summary.csv")
 
 # ---------------------------------------------------------------------------
 # Publication RC params
@@ -100,9 +99,10 @@ def annotate_heatmap(ax, mat, vmin, vmax, fmt=".3f", fontsize=7):
 
 
 def _save(fig, out_dir, basename, run_tag):
-    """Save figure as PDF + PNG."""
+    """Save the figure in PDF and PNG format."""
+    name = f"{basename}_{run_tag}" if run_tag else basename
     for ext in ["pdf", "png"]:
-        path = os.path.join(out_dir, f"{basename}_{run_tag}.{ext}")
+        path = os.path.join(out_dir, f"{name}.{ext}")
         fig.savefig(path, dpi=300, bbox_inches="tight")
         print(f"  Saved: {path}")
 
@@ -112,9 +112,9 @@ def _save(fig, out_dir, basename, run_tag):
 # ---------------------------------------------------------------------------
 
 def panel_a_qzr(ax, df_a):
-    """(a) QZR_nonzero heatmap - plasma, 0-0.5."""
+    """(a) QZR_nonzero heatmap - plasma, 0-0.65."""
     mat = to_mat(df_a, "QZR_nonzero")
-    vmin, vmax = 0.0, 0.5
+    vmin, vmax = 0.0, 0.65
     im = ax.imshow(mat, aspect="auto", cmap="plasma", origin="upper",
                    vmin=vmin, vmax=vmax)
     ax.set_xticks(range(len(SUBLAYER_ORDER)))
@@ -131,11 +131,11 @@ def panel_a_qzr(ax, df_a):
 
 
 def panel_b_odr(ax, df_a):
-    """(b) ODR heatmap - log10, hot_r, auto range."""
+    """(b) ODR heatmap - hot_r, linear scale."""
     odr_mat = to_mat(df_a, "ODR")
-    log_odr = np.log10(np.clip(odr_mat, 1e-3, None))
-    vmin, vmax = float(np.nanmin(log_odr)), float(np.nanmax(log_odr))
-    im = ax.imshow(log_odr, aspect="auto", cmap="hot_r", origin="upper",
+    vmax = max(250.0, float(np.nanmax(odr_mat)))
+    vmin = -0.2 * vmax
+    im = ax.imshow(odr_mat, aspect="auto", cmap="hot_r", origin="upper",
                    vmin=vmin, vmax=vmax)
     ax.set_xticks(range(len(SUBLAYER_ORDER)))
     ax.set_xticklabels(SUBLAYER_ORDER)
@@ -143,10 +143,10 @@ def panel_b_odr(ax, df_a):
     ax.set_yticklabels([f"L{i}" for i in range(N_LAYERS)])
     ax.set_xlabel("Sublayer")
     ax.set_ylabel("Encoder Layer")
-    ax.set_title(r"(b) Outlier Dominance Ratio (log$_{10}$ ODR)")
+    ax.set_title("(b) Outlier Dominance Ratio (ODR)")
     cb = plt.colorbar(im, ax=ax, shrink=0.85)
-    cb.set_label(r"log$_{10}$(ODR)")
-    annotate_heatmap(ax, log_odr, vmin, vmax, fmt=".1f")
+    cb.set_label("ODR")
+    annotate_heatmap(ax, odr_mat, vmin, vmax, fmt=".0f")
     return im
 
 
@@ -160,7 +160,7 @@ def main():
 
     print("Loading CSV ...")
     df_a = pd.read_csv(CSV_A_SUMMARY)
-    print(f"  A_summary: {len(df_a)} rows")
+    print(f"  {CSV_A_SUMMARY}: {len(df_a)} rows")
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5.5))
 

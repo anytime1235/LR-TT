@@ -14,17 +14,15 @@ A, B and C, whose updates and transfers are orchestrated in Python.
 """
 
 from typing import Optional, Tuple, Any, Dict
-import math
 import torch
 from torch import Tensor
 from torch.nn import Module
 
-from aihwkit.simulator.tiles.base import SimulatorTileWrapper, SimulatorTile
+from aihwkit.simulator.tiles.base import SimulatorTile
 from aihwkit.simulator.tiles.analog import AnalogTile
 from aihwkit.simulator.tiles.floating_point import FloatingPointTile
 from aihwkit.simulator.tiles.lrtt_controller import LRTTController
 from aihwkit.simulator.configs.devices import FloatingPointDevice
-from aihwkit.simulator.parameters.base import RPUConfigGeneric
 from aihwkit.simulator.parameters.enums import RPUDataType
 from aihwkit.simulator.configs.configs import SingleRPUConfig, UnitCellRPUConfig
 
@@ -59,14 +57,14 @@ class LRTTSimulatorTile(SimulatorTile, Module):
         ] = None,  # float32 if None
         **kwargs,  # further keyword arguments are ignored
     ):
-        """Initialize LRTT simulator tile.
+        """Initialize the LR-TT simulator tile.
 
         Args:
             d_size: Output size (out_features from AnalogLinear)
             x_size: Input size (in_features from AnalogLinear)
             rpu_config: Must contain a PythonLRTTDevice
-            dtype: Data type for tiles
-            bias: Whether the C tile has a digital bias
+            dtype: Data type (float32 if None; the A, B and C tiles are float32)
+            bias: Whether the C tile has a bias (digital with the default mapping_c)
         """
         Module.__init__(self)
 
@@ -96,7 +94,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
                 f"Invalid rank {self.rank} for dimensions {d_size}x{x_size}"
             )
 
-        # Extract LRTT parameters
+        # Extract LR-TT parameters
         self.transfer_lr = getattr(self.lrtt_config, "transfer_lr", 1.0)
         self.transfer_every = getattr(self.lrtt_config, "transfer_every", 32)
         self.units_in_mbatch = getattr(self.lrtt_config, "units_in_mbatch", False)
@@ -171,7 +169,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
                 return base_update
 
             # Create a copy and apply tile-specific overrides
-            # Copy all fields explicitly
+            # Copy the bit length, pulse type, manual-scaling and update-management fields
             update_copy = UpdateParameters(
                 desired_bl=base_update.desired_bl,
                 pulse_type=base_update.pulse_type,
@@ -302,7 +300,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
             if 'bias' in name:
                 param.requires_grad = _train_bias
 
-        # Create LRTT controller with all parameters
+        # Create the LR-TT controller with all parameters
         self.controller = LRTTController(
             tile_a=self.tile_a,
             tile_b=self.tile_b,
@@ -336,7 +334,6 @@ class LRTTSimulatorTile(SimulatorTile, Module):
             te_warmup_steps=getattr(self.lrtt_config, "te_warmup_steps", 0),
             num_reads=getattr(self.lrtt_config, "num_reads", 1),
             multi_read_mode=getattr(self.lrtt_config, "multi_read_mode", "average"),
-            update_mode=getattr(self.lrtt_config, "update_mode", "lora"),
             transfer_method=getattr(self.lrtt_config, "transfer_method", "onehot"),
             transfer_rank_schedule=getattr(self.lrtt_config, "transfer_rank_schedule", "all"),
             transfer_ranks_per_step=getattr(self.lrtt_config, "transfer_ranks_per_step", 1),
@@ -368,25 +365,6 @@ class LRTTSimulatorTile(SimulatorTile, Module):
         self.controller.two_amp_enabled = post_init.get("two_amp_enabled", False)
         self.controller.two_amp_ratio = post_init.get("two_amp_ratio", 0.5)
 
-        # Reconstruction parameters (for update_mode='reconstruction')
-        self.controller.recon_lambda_a = post_init.get("recon_lambda_a", 1e-3)
-        self.controller.recon_lambda_b = post_init.get("recon_lambda_b", 1e-3)
-        self.controller.recon_use_scalar_stabilizer = post_init.get(
-            "recon_use_scalar_stabilizer", False
-        )
-        self.controller.recon_use_exact_gram = post_init.get(
-            "recon_use_exact_gram", False
-        )
-        self.controller.recon_exact_gram_every = post_init.get(
-            "recon_exact_gram_every", 0
-        )
-        self.controller.recon_ema_beta = post_init.get("recon_ema_beta", 0.9)
-        self.controller.recon_lr_scale = post_init.get("recon_lr_scale", 1.0)
-        self.controller.recon_clip_norm = post_init.get("recon_clip_norm", 10.0)
-        self.controller.recon_use_clip_norm = post_init.get(
-            "recon_use_clip_norm", False
-        )
-
         # Logging of the A/B update inputs
         self.controller.log_ab_scaling = post_init.get("log_ab_scaling", False)
         self.controller.log_ab_scaling_every = post_init.get("log_ab_scaling_every", 10)
@@ -404,7 +382,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
             self.controller.gran_a = desired_bl * dw_min_a
             self.controller.gran_b = desired_bl * dw_min_b
 
-        # Initialize LRTT weights
+        # Initialize the LR-TT weights
         self.controller.reinit()
 
         # Hook individual tile updates to route through controller
@@ -434,7 +412,8 @@ class LRTTSimulatorTile(SimulatorTile, Module):
             same learning rates lr_eff_a/lr_eff_b:
               tile_a: orig_update(g, d)
               tile_b: orig_update(x, A^T@d)
-            tile_c -> no-op (C is changed only by transfers).
+            tile_c -> no gradient update of C; advances the transfer counter
+            and runs the transfer when it is due.
         """
         # Store original update methods
         self.tile_a._orig_update = self.tile_a.update
@@ -535,7 +514,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
                 return None
             return update_wrapper
 
-        def hooked_c_noop(x_input, d_input, *args, **kwargs):
+        def hooked_c_update(x_input, d_input, *args, **kwargs):
             # No gradient update of C (C changes only by transfers)
             # Track lr_sgd for transfer LR computation
             ctrl._last_lr_sgd = self.tile_c.get_learning_rate()
@@ -551,7 +530,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
 
         self.tile_a.update = hooked_ab(self.tile_a, "tile_a")
         self.tile_b.update = hooked_ab(self.tile_b, "tile_b")
-        self.tile_c.update = hooked_c_noop
+        self.tile_c.update = hooked_c_update
 
     def _hook_tile_updates_nfi(self) -> None:
         """Hook setup for forward_inject=False.
@@ -564,14 +543,14 @@ class LRTTSimulatorTile(SimulatorTile, Module):
                 if self._update_handled:
                     return None
 
-                # Tile C gets the full inputs, use those for LRTT update
+                # Tile C gets the full inputs, use those for the LR-TT update
                 if tile_name == "tile_c":
                     self._update_handled = True  # Mark as handled
 
                     # Get learning rate
                     lr = self.tile_c.get_learning_rate()
 
-                    # Route through controller for proper LRTT update
+                    # Route through the controller for the LR-TT update
                     self.controller.ab_weight_update(
                         x=x_input,
                         d=d_input,
@@ -584,7 +563,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
                     if self.controller.should_transfer():
                         self.controller.ab_weight_transfer()
 
-                # Don't call original update on any tile - LRTT handles all updates
+                # Don't call the original update of any tile; the controller performs all updates
                 return None
 
             return update_wrapper
@@ -624,11 +603,11 @@ class LRTTSimulatorTile(SimulatorTile, Module):
         non_blocking: bool = False,
         tensor_view: Optional[Tuple] = None,  # For array compatibility
     ) -> Tensor:
-        """Forward pass with LRTT forward injection.
+        """Forward pass: y = C@x, or y = C@x + alpha*A@(B@x) with forward injection.
 
         Args:
             x_input: Input tensor
-            bias: Bias flag (not supported)
+            bias: Not used (the digital bias of tile_c is added by tile_c.forward())
             in_trans: Input transposed
             out_trans: Output transposed
             is_test: Not used
@@ -664,7 +643,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
         out_trans: bool = False,
         non_blocking: bool = False,
     ) -> Tensor:
-        """LRTT backward pass using only analog tile operations.
+        """LR-TT backward pass using only analog tile operations.
 
         Computes:
         - If forward_inject_enabled: x_grad = C^T @ d + alpha * B^T @ (A^T @ d)
@@ -682,7 +661,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
         xg_c = self.tile_c.backward(d_bf)  # [batch, x_size]
 
         if self.controller.forward_inject_enabled:
-            # Full LRTT backward: C^T@d + alpha * B^T@(A^T@d)
+            # Full LR-TT backward: C^T@d + alpha * B^T@(A^T@d)
             da = self.tile_a.backward(d_bf)  # [batch, rank]
             xg_ab = self.tile_b.backward(da)  # [batch, x_size]
             x_grad = xg_c + self.controller.effective_alpha * xg_ab
@@ -705,7 +684,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
         out_trans: bool = False,
         non_blocking: bool = False,
     ) -> None:
-        """LRTT update: A/B LoRA updates + periodic transfer.
+        """LR-TT update: A/B updates from the projections, then the transfer when it is due.
 
         Args:
             x_input: Input tensor
@@ -727,7 +706,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
         # Get current learning rate (assuming all tiles have same LR)
         lr = self.get_learning_rate()
 
-        # Perform A/B LoRA-style updates with projections
+        # A/B updates from the projections B@x and A^T@d
         # ab_weight_update does its own tile_b.forward() and tile_a.backward()
         # internally, so x_input and d_input are used directly.
         self.controller.ab_weight_update(
@@ -749,7 +728,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
         return self.tile_c.get_weights()
 
     def get_effective_weights(self) -> Tuple[Tensor, Optional[Tensor]]:
-        """Get effective LRTT weights: W_eff = W_visible + alpha * A @ B.
+        """Get effective LR-TT weights: W_eff = W_visible + alpha * A @ B.
 
         This is a separate method for when effective weights are explicitly needed.
 
@@ -775,7 +754,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
     ) -> None:
         """Set visible weights (and bias) on tile_c.
 
-        When tile_c is created with bias=True, it supports digital_bias:
+        With bias=True and the default mapping_c (digital_bias=True), tile_c has a digital bias:
         - bias is stored as a PyTorch Parameter in tile_c.bias
         - forward() automatically adds bias to output
         - update() and transfer only affect weights, not bias
@@ -785,13 +764,12 @@ class LRTTSimulatorTile(SimulatorTile, Module):
             bias: Bias tensor [d_size] (stored in tile_c.bias if digital_bias=True)
             **kwargs: Additional arguments (passed to tile_c.set_weights)
         """
-        # Pass bias to tile_c - it will handle digital_bias internally
-        # If tile_c.digital_bias=True, bias is stored in tile_c.bias Parameter
-        # If tile_c.digital_bias=False, bias is ignored
+        # tile_c.set_weights() stores the bias as any aihwkit tile does
+        # (in the tile_c.bias Parameter for a digital bias)
         self.tile_c.set_weights(weight, bias, **kwargs)
 
     def get_lrtt_component_weights(self) -> Tuple[Tensor, Tensor, Tensor]:
-        """Get individual LRTT component weights.
+        """Get individual LR-TT component weights.
 
         Returns:
             Tuple of (visible_weights, A_weights, B_lr_weights)
@@ -805,7 +783,7 @@ class LRTTSimulatorTile(SimulatorTile, Module):
     def set_lrtt_component_weights(
         self, visible: Tensor, A: Tensor, B_lr: Tensor
     ) -> None:
-        """Set individual LRTT component weights.
+        """Set individual LR-TT component weights.
 
         Args:
             visible: Visible weights [d_size, x_size]
@@ -860,7 +838,8 @@ class LRTTSimulatorTile(SimulatorTile, Module):
 
         if data.numel() != size_a + size_b + size_c:
             raise TileError(
-                f"Hidden parameter size mismatch: expected {size_a + size_b + size_c}, got {data.numel()}"
+                f"Hidden parameter size mismatch: expected {size_a + size_b + size_c}, "
+                f"got {data.numel()}"
             )
 
         self.tile_a.set_hidden_parameters(data[:size_a])
@@ -880,12 +859,13 @@ class LRTTSimulatorTile(SimulatorTile, Module):
         self.tile_c.diffuse_weights(alpha)
 
     def post_update_step(self) -> None:
-        """Operators that need to be called once per mini-batch.
+        """Apply decay and diffusion to the tiles whose device requires it.
 
-        Called by the analog optimizer after the weight updates. Applies decay
-        and diffusion to each of the three tiles (A, B, C) whose device
-        requires it, e.g. retention decay of a device with a finite lifetime
-        such as the capacitor-based 6T1C model of the A/B tiles.
+        Applies the decay and diffusion of each of the three tiles (A, B, C)
+        whose device requires it, e.g. retention decay of a device with a finite
+        lifetime such as the capacitor-based 6T1C model of the A/B tiles. During
+        training, the analog optimizer calls post_update_step() of tile_a, tile_b
+        and tile_c directly, which applies the same operators.
         """
         # Apply decay to each tile based on its device config (lifetime decay)
         # tile_a
@@ -959,17 +939,14 @@ class LRTTSimulatorTile(SimulatorTile, Module):
             method: Transfer method override.
                    "onehot" - One-hot reading (pulsed update)
                    "direct" - Direct weight access (pulsed update)
-                   "set" - Exact floating-point update of C (no pulses)
+                   "set" - Exact floating-point update of C (no pulses; tile built
+                           with transfer_method="set")
                    If None, use controller's transfer_method setting.
         """
         self.controller.ab_weight_transfer(method=method)
 
     def _sync_controller_device(self, x_input: Tensor) -> None:
-        """Let the controller follow the input when the device types differ.
-
-        A tile that stays in CPU memory never passes through ``cpu()``, so on a
-        machine with a GPU the controller would keep its CUDA default.
-        """
+        """Move the controller to the device type of the input when they differ."""
         if x_input.device.type != self.controller.device.type:
             self.controller.set_device(x_input.device)
 

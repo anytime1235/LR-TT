@@ -1,22 +1,11 @@
-# IBM Analog Hardware Acceleration Kit: Unit Tests
+# Tests
 
+The test suite of aihwkit and the LR-TT smoke test run with pytest (`pip install pytest parameterized`). From the repository root:
 
-This project contains a unittest compatible test suite, that can be executed by any Python test runner. The recommended runner is pytest, which can be installed along with a number of other development tools used in aihwkit via:
 ```
-pip install -r requirements-dev.txt 
-```
-
-To run the full test suite simply do (from the command line):
-```
-make pytest
+make pytest                                   # full suite
+python -m pytest tests/test_lrtt_smoke.py     # LR-TT smoke test
+pytest -v -s tests/test_presets.py            # one file
 ```
 
-To run individual test files, you can use, e.g.
-```
-pytest -v -s tests/test_presets.py
-```
-
-Individual tests can be run by giving the name, e.g.:
-```
-pytest -v -s tests/test_presets.py::PresetTest_TTv2IdealizedPreset::test_tile_preset
-```
+CUDA tests are skipped when the package is built without CUDA (or with `SKIP_CUDA_TESTS` set).

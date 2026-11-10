@@ -4,10 +4,10 @@
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
 #
-# I/O-precision probe (Fig. 5d), one epoch per run: Q, K, V and O lowered
+# I/O-precision probe, one epoch per run: Q, K, V and O lowered
 # together to 4-7 bit with FFN1 and FFN2 at 8 bit, and FFN1 or FFN2 at 4 bit
 # with all other sublayer groups at 8 bit.
-# Settings shared by the probe launchers (see README.md): ideal device (FP32
+# Settings shared by the probe launchers: ideal device (FP32
 # weight update), all 72 encoder linear layers analog, IO 8 bit with AbsMax
 # noise management and no output noise; --per-layer-bits sets the forward and
 # backward DAC/ADC resolution of the probed group in all 12 layers.
@@ -28,7 +28,7 @@ COMMON="--method ideal --target-layers all --noise-management abs_max \
 mkdir -p "$OUT_BASE"
 
 echo "============================================"
-echo "Sensitivity Sweep (1ep): QKVO(4,5,6,7), FFN1(4), FFN2(4)"
+echo "I/O-precision probe (1ep): QKVO(4,5,6,7), FFN1(4), FFN2(4)"
 echo "Started: $(date)"
 echo "============================================"
 
