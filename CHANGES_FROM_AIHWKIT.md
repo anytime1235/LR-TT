@@ -19,6 +19,8 @@ and `pyproject.toml`, `setup.cfg`, `requirements.txt` and
 | `src/aihwkit/optim/lrtt_grad_accum_patch.py` | gradient accumulation for LR-TT tiles, applied on import: replaces `AnalogOptimizerMixin.step()` of aihwkit's analog optimizers (the inputs and errors stored for an LR-TT tile are applied per gradient-accumulation group; other analog tiles with several stored entries are updated once per entry) and `LRTTController._ab_weight_update_lora()`, and adds `AnalogOptimizerMixin._pad_and_cat()`; imported by the BERT-base LR-TT scripts |
 | `src/aihwkit/linalg/lrtt_kernels.py` | PyTorch tensor helpers; `compose_lrtt_weights()` forms `C + alpha * A @ B` for `LRTTSimulatorTile.get_effective_weights()` |
 | `tests/test_lrtt_smoke.py` | smoke test of an LR-TT layer on CPU and CUDA |
+| `tests/test_lrtt_grad_accum_window.py` | tests of the step of `lrtt_grad_accum_patch.py` with fewer or more forward passes per step than `_grad_accum_steps` and with a layer called twice per forward pass (CPU) |
+| `tests/test_analog_zero_grad.py` | tests of `zero_grad()` of the analog optimizers, with aihwkit's step and with the step of `lrtt_grad_accum_patch.py` (CPU) |
 | `experiments/` | experiment code and run configurations of the paper |
 | `NOTICE.md`, `CITATION.cff`, `requirements-paper.txt`, `CHANGES_FROM_AIHWKIT.md` | attribution, citation metadata, experiment requirements, this list |
 
@@ -42,6 +44,7 @@ the behavior of aihwkit.
 | `src/aihwkit/simulator/rpu_base_src/rpu_base_devices.cpp` | Python bindings of the three fields |
 | `src/aihwkit/simulator/parameters/training.py` | the three fields in `UpdateParameters` |
 | `src/aihwkit/simulator/configs/__init__.py` | exports `PythonLRTTDevice`, `PythonLRTTRPUConfig` and the configuration helpers `lrtt_idealized_config()`, `lrtt_constant_step_config()`, `lrtt_lora_style_config()`, `lrtt_mixed_precision_config()`, `lrtt_inference_config()` and `lrtt_config_from_attributes()` of `lrtt_config.py` |
+| `src/aihwkit/optim/analog_optimizer.py` | `AnalogOptimizerMixin.zero_grad()`: after the `zero_grad()` of the torch optimizer, also clears the inputs and errors stored in the `AnalogContext` of every analog tile of the optimizer, so that micro-batches back-propagated before a `zero_grad()` enter no later `step()` |
 | `CMakeLists.txt` | compute capability 9.0 added to the default `RPU_CUDA_ARCHITECTURES` |
 | `setup.py` | package description, URL, authors, Python and operating-system requirements; `paper` extra |
 | `MANIFEST.in` | `LICENSE`, `NOTICE.md`, `CITATION.cff` and `CHANGES_FROM_AIHWKIT.md` included |

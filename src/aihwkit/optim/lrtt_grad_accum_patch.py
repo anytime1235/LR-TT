@@ -39,6 +39,11 @@ Usage:
 
     optimizer = AnalogSGD(model.parameters(), lr=0.01)
     optimizer._grad_accum_steps = GRAD_ACCUM  # forward passes per optimizer step
+    optimizer._uses_per_forward = DEPTH  # optional, see _accumulation_groups()
+
+A step may see fewer or more forward passes than _grad_accum_steps, e.g. after a
+zero_grad() inside an accumulation window; _accumulation_groups() groups the
+entries that are present.
 """
 
 import torch as _torch
@@ -181,6 +186,64 @@ LRTTController._ab_weight_update_lora = _ab_update_with_snapshot
 
 
 # Patch 2: step() with per-group tile update
+def _accumulation_groups(optimizer, n_micro, grad_accum_steps):
+    """Group the stored entries of one analog context into forward passes.
+
+    The step updates the tile with ``n_groups`` groups of ``entries_per_fwd``
+    consecutive entries each (``n_micro = entries_per_fwd * n_groups``), one
+    group per forward pass. The entries per forward pass are:
+
+    * ``optimizer._uses_per_forward`` if it is set: an int >= 1, the number of
+      calls of the layer in one forward pass (weight sharing, e.g. 12 for a
+      layer shared by 12 depths); ``n_micro`` must be a multiple of it. It
+      applies to every LR-TT layer of the optimizer;
+    * else ``n_micro // grad_accum_steps`` if ``n_micro`` is a multiple of
+      ``grad_accum_steps`` (a regular step);
+    * else 1: each entry is one forward pass. This is exact for a layer called
+      once per forward pass, e.g. when a ``zero_grad`` inside an accumulation
+      window left fewer entries than ``grad_accum_steps``, or when more forward
+      passes than ``grad_accum_steps`` were back-propagated.
+
+    Limit: the entries do not show how many times a layer was called per
+    forward pass. For a layer called k > 1 times per forward pass, a step with
+    fewer or more forward passes than ``grad_accum_steps`` cannot be told apart from a
+    regular step or from a layer called once unless ``_uses_per_forward`` is
+    set; its entries are then grouped wrongly. Likewise, for a layer called
+    once per forward pass, a step with j * ``grad_accum_steps`` passes (j > 1)
+    is grouped as j-fold weight sharing unless ``_uses_per_forward`` is 1.
+
+    Args:
+        optimizer: the analog optimizer; ``_uses_per_forward`` is read from it.
+        n_micro: the number of stored entries of the analog context.
+        grad_accum_steps: the forward passes of a regular step
+            (``optimizer._grad_accum_steps``).
+
+    Returns:
+        ``(entries_per_fwd, n_groups)``.
+
+    Raises:
+        ValueError: if ``_uses_per_forward`` is neither None nor an int >= 1, or
+            ``n_micro`` is not a multiple of it.
+    """
+    uses = getattr(optimizer, '_uses_per_forward', None)
+    if uses is not None:
+        if isinstance(uses, bool) or not isinstance(uses, int) or uses < 1:
+            raise ValueError(
+                'optimizer._uses_per_forward must be None or an int >= 1 (calls of a '
+                f'layer per forward pass), got {uses!r}')
+        if n_micro % uses:
+            raise ValueError(
+                f'an analog layer holds n_micro = {n_micro} stored entries, not a multiple '
+                f'of optimizer._uses_per_forward = {uses} '
+                f'(optimizer._grad_accum_steps = {grad_accum_steps})')
+        entries_per_fwd = uses
+    elif n_micro % grad_accum_steps == 0:
+        entries_per_fwd = n_micro // grad_accum_steps
+    else:
+        entries_per_fwd = 1
+    return entries_per_fwd, n_micro // entries_per_fwd
+
+
 @_no_grad()
 def _step_grad_accum(self, closure=None, **kwargs):
     # Digital parameter update; skip AnalogOptimizerMixin in MRO
@@ -190,6 +253,7 @@ def _step_grad_accum(self, closure=None, **kwargs):
     # How many grad_accum forward passes were done before this step().
     # Must be set by the training script: optimizer._grad_accum_steps = K
     # Default 1 = no grad_accum (all entries from weight sharing).
+    # _accumulation_groups() groups the entries of an LR-TT layer into passes.
     grad_accum_steps = getattr(self, '_grad_accum_steps', 1)
 
     # Analog parameter update
@@ -255,14 +319,15 @@ def _step_grad_accum(self, closure=None, **kwargs):
                     # (instead of the update hook of tile_c, which handles one
                     # call per forward pass)
                     #
-                    # n_micro = entries_per_fwd * grad_accum_steps
+                    # n_micro = entries_per_fwd * n_groups (_accumulation_groups)
                     #   entries_per_fwd: uses of the layer per forward pass
                     #                    (1 without weight sharing)
-                    #   grad_accum_steps: number of forward passes before step()
+                    #   n_groups: number of forward passes before step()
                     #
                     # Within each grad_accum group, concatenate weight-sharing
                     # entries (same forward pass); the groups are processed one after the other.
-                    entries_per_fwd = n_micro // grad_accum_steps
+                    entries_per_fwd, n_groups = _accumulation_groups(
+                        self, n_micro, grad_accum_steps)
 
                     # Snapshot A0, B0 for consistent projections
                     _dev = analog_tile.device
@@ -296,7 +361,7 @@ def _step_grad_accum(self, closure=None, **kwargs):
                         d_amax_seqs = []
                         xb_amax_seqs = []
                         da_amax_seqs = []
-                        for g in range(grad_accum_steps):
+                        for g in range(n_groups):
                             start = g * entries_per_fwd
                             end = start + entries_per_fwd
                             x_g = self._pad_and_cat(
@@ -363,7 +428,7 @@ def _step_grad_accum(self, closure=None, **kwargs):
                     # Signal snapshot path to skip per-call EMA update
                     controller._snapshot_lr_eff = True
 
-                    for g in range(grad_accum_steps):
+                    for g in range(n_groups):
                         start = g * entries_per_fwd
                         end = start + entries_per_fwd
 
@@ -418,7 +483,8 @@ def _step_grad_accum(self, closure=None, **kwargs):
                     # FI hooks pair tile_a + tile_b updates: tile_a.update()
                     # caches data, tile_b.update() triggers both _orig_update.
                     # Must process tile_a and tile_b together per group.
-                    entries_per_fwd = n_micro // grad_accum_steps
+                    entries_per_fwd, n_groups = _accumulation_groups(
+                        self, n_micro, grad_accum_steps)
 
                     if tile_name == 'tile_c':
                         # tile_c: no gradient update (C changes only by transfers);
@@ -427,7 +493,7 @@ def _step_grad_accum(self, closure=None, **kwargs):
                         controller._last_lr_sgd = lr  # sync for effective_alpha
                         m_batch = analog_ctx.analog_input[0].shape[0]
                         controller._update_dynamic_te(lr)
-                        step_increment = m_batch * grad_accum_steps
+                        step_increment = m_batch * n_groups
                         controller._last_m_batch = step_increment
                         controller.transfer_counter += step_increment
                         if controller.should_transfer():
@@ -461,7 +527,7 @@ def _step_grad_accum(self, closure=None, **kwargs):
                             x_b_amax_seqs = []
                             d_b_amax_seqs = []   # = d_b / alpha (matches FI hook rescaling)
 
-                        for g in range(grad_accum_steps):
+                        for g in range(n_groups):
                             start = g * entries_per_fwd
                             end = start + entries_per_fwd
 

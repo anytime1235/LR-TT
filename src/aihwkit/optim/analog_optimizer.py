@@ -3,6 +3,9 @@
 # (C) Copyright 2020, 2021, 2022, 2023, 2024 IBM. All Rights Reserved.
 #
 # Licensed under the MIT license. See LICENSE file in the project root for details.
+#
+# Modifications (C) Copyright 2025, 2026 Young Woon Cho, Jaeweon Park, Jongun Won
+# and Sangbum Kim, Seoul National University. Licensed under the MIT license.
 
 """Analog-aware inference optimizer."""
 
@@ -142,6 +145,28 @@ class AnalogOptimizerMixin:
                 if isinstance(param, AnalogContext):
                     param.analog_tile.post_update_step()
         return ret
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        """Reset the parameter gradients and the analog update records.
+
+        Calls ``zero_grad`` of the torch optimizer this class is built on
+        (SGD, Adam, or the class given to ``AnalogOptimizer``; ``set_to_none``
+        as there), then clears the records of every ``AnalogContext`` in the
+        parameter groups: the inputs and output gradients that backward
+        stored for the next analog update (``analog_input``,
+        ``analog_grad_output``). A backward pass before the call thus enters
+        no later ``step``, for the analog tiles as for the digital parameters.
+        The records are made in backward, so a forward before the call whose
+        backward runs after it enters the next ``step``.
+
+        Args:
+            set_to_none: passed to the torch optimizer's ``zero_grad``.
+        """
+        super().zero_grad(set_to_none=set_to_none)  # type: ignore[misc]
+        for group in self.param_groups:
+            for param in group["params"]:
+                if isinstance(param, AnalogContext):
+                    param.reset()
 
     def set_learning_rate(self, learning_rate: float = 0.1) -> None:
         """Update the learning rate to a new value.
