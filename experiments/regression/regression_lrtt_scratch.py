@@ -10,11 +10,17 @@
 
 Core-state trajectory analysis of the paper's regression simulations (see
 README.md for the corresponding figures).
-Default settings: 6T1C A/B tiles, SoftBounds core C, one-hot rank-wise
-transfer. run_multi_param_experiments() trains several configurations on the
-same problem and projects their C trajectories with PCA; with
---asymmetry-sweeps the __main__ block runs the asymmetry sweeps of the core
-tile and of the A/B tiles.
+Default settings (common to all paper runs): 9x9 problem, ternary inputs,
+6T1C A/B tiles with retention, SoftBounds core C, one-hot rank-wise transfer,
+ideal I/O, stochastic pulses, batch size 1, seed 42.
+run_multi_param_experiments() trains several configurations on the same
+problem and projects their C trajectories with PCA; paper_param_configs()
+returns the configurations of each paper figure.
+
+Usage:
+    python regression_lrtt_scratch.py --paper fig4 --no-wandb    # Fig. 4d,e
+    python regression_lrtt_scratch.py --paper supp5 --no-wandb   # Supplementary Fig. 5
+    python regression_lrtt_scratch.py --no-wandb                 # single run, defaults
 """
 
 import os
@@ -45,7 +51,6 @@ from aihwkit.simulator.parameters import PulseType
 
 # Set device
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"Using device: {DEVICE}")
 
 # ============================================================================
 # Configuration
@@ -89,12 +94,13 @@ class ScratchExperimentConfig:
     # False: dynamic scaling with update_management, lrtt_lr sets the update size
     # In both modes lrtt_lr also multiplies the transfer rate (scale_transfer_lr=True)
     use_manual_scaling = False
-    lrtt_lr = 0.2852  # Optimizer learning rate
+    lrtt_lr = 0.003  # Optimizer learning rate (fixed across all runs)
 
     # LR-TT configuration
-    lrtt_rank = 4  # Rank r of the auxiliary factors
-    lrtt_transfer_every = 116  # Transfer period (updates)
-    lora_alpha = 12.89  # Transfer rate (transfer_lr)
+    # rank and transfer period are set per run (paper_param_configs())
+    lrtt_rank = 1  # Rank r of the auxiliary factors
+    lrtt_transfer_every = 1  # Transfer period tau (updates)
+    lora_alpha = 0.3  # Transfer rate (transfer_lr, fixed across all runs)
 
     # Reinit configuration
     # Options:
@@ -150,7 +156,7 @@ class ScratchExperimentConfig:
     ab_dw_min = 0.001981  # A/B tile dw_min (from 6T1C fitting)
     c_w_max = 1.0  # Maximum weight value
     c_w_min = -1.0  # Minimum weight value
-    c_dw_min = 0.000804  # C tile dw_min
+    c_dw_min = 0.0008  # C tile dw_min
     c_desired_bl = 10  # Bit length for C transfer (higher for accuracy)
 
     # SoftBoundsReferenceDevice / LinearStepDevice additional parameters
@@ -165,8 +171,8 @@ class ScratchExperimentConfig:
     # create_6t1c_device() converts the batch lifetime to a pulse lifetime;
     # the training loop calls decay_weights() desired_bl times per batch
     # (1 - 1/lifetime_pulse)^desired_bl = (1 - 1/lifetime_batch)
-    # e.g. lifetime=24.89 keeps 1 - 1/24.89 = 96% of the A/B weights per batch
-    lifetime = 24.89  # A tile lifetime in batch units (0 = no decay)
+    # e.g. lifetime=1000 keeps 1 - 1/1000 = 99.9% of the A/B weights per batch
+    lifetime = 1000  # A tile lifetime in batch units (0 = no decay)
     b_lifetime = None  # B tile lifetime (None = same as lifetime, 0 = no decay)
     include_retention = True  # Enable/disable retention effects
 
@@ -186,13 +192,14 @@ class ScratchExperimentConfig:
     x_scaling = None  # Input (x) scaling factor (global default)
     d_scaling = None  # Gradient (d) scaling factor (global default)
 
-    # Separate A/B tile scaling factors (override global if set)
+    # Separate A/B tile scaling factors (override global if set; like the global
+    # factors they set the pulse scaling only when use_manual_scaling=True)
     # A tile update: x=XB (B projection of input), d=original gradient
     # B tile update: x=original input, d=DA (A^T projection of gradient)
-    a_x_scaling = 0.604  # A tile x scaling
-    a_d_scaling = 0.343  # A tile d scaling
+    a_x_scaling = 0.2651  # A tile x scaling
+    a_d_scaling = 0.5359  # A tile d scaling
     b_x_scaling = 1.0   # B tile x scaling (None = use global x_scaling)
-    b_d_scaling = 0.419  # B tile d scaling
+    b_d_scaling = 0.7103  # B tile d scaling
 
     # Logging of the A/B update inputs (x and d maxima)
     log_ab_scaling = True  # Enable x,d max value logging
@@ -1615,6 +1622,86 @@ def plot_combined_training_figures(all_results: dict,
     return saved_paths
 
 
+# ============================================================================
+# Paper run configurations
+# ============================================================================
+
+# Settings shared by all paper runs (equal to the ScratchExperimentConfig defaults)
+PAPER_COMMON = {
+    'lora_alpha': 0.3, 'lrtt_lr': 0.003,
+    'lifetime': 1000, 'b_lifetime': None,
+    'ab_dw_min': 0.001981, 'c_dw_min': 0.0008, 'c_desired_bl': 10,
+    'transfer_method': 'onehot',
+}
+
+# (gamma_up, gamma_down) of the 6T1C fit
+GAMMA_6T1C = (-0.1678, 0.1410)
+
+
+def _gamma_pair(magnitude: float) -> tuple:
+    """(gamma_up, gamma_down) with the signs of the 6T1C fit and the given |gamma|."""
+    if magnitude == 0:
+        return (0.0, 0.0)
+    return (-float(magnitude), float(magnitude))
+
+
+def paper_param_configs(name: str) -> list:
+    """Configurations for run_multi_param_experiments() of one paper figure.
+
+    Each call of run_multi_param_experiments() fits one PCA basis to all of its
+    trajectories, so a figure with two panels is run as one call.
+
+    Args:
+        name: 'fig4d'  - SoftBounds core, tau = 1, r = 1, 2, 4
+              'fig4e'  - SoftBounds core, r = 1, tau = 1, 10, 100
+              'fig4'   - Fig. 4d and 4e (r = 1, tau = 1 shared; 5 runs)
+              'supp5a' - LinearStep core, r = 1, tau = 10, core |gamma| = 0, 1, 2, 5,
+                         A/B gamma of the 6T1C fit
+              'supp5b' - LinearStep core, r = 1, tau = 10, A/B |gamma| = 0, 1, 2, 5,
+                         core gamma of the 6T1C fit
+              'supp5'  - Supplementary Fig. 5a and 5b (8 runs)
+
+    Returns:
+        List of dicts with a 'label' key and ScratchExperimentConfig overrides
+    """
+    def lrtt(rank, tau, **overrides):
+        return {'label': f'r={rank}, tau={tau}', 'lrtt_rank': rank,
+                'lrtt_transfer_every': tau, **PAPER_COMMON, **overrides}
+
+    def core_gamma(g):
+        up, down = _gamma_pair(g)
+        cfg = lrtt(1, 10, c_device_type='linearstep',
+                   c_gamma_up=up, c_gamma_down=down,
+                   ab_gamma_up=GAMMA_6T1C[0], ab_gamma_down=GAMMA_6T1C[1])
+        cfg['label'] = f'C gamma={g}'
+        return cfg
+
+    def ab_gamma(g):
+        up, down = _gamma_pair(g)
+        cfg = lrtt(1, 10, c_device_type='linearstep',
+                   ab_gamma_up=up, ab_gamma_down=down,
+                   c_gamma_up=GAMMA_6T1C[0], c_gamma_down=GAMMA_6T1C[1])
+        cfg['label'] = f'AB gamma={g}'
+        return cfg
+
+    fig4d = [lrtt(r, 1, c_device_type='softbounds') for r in (1, 2, 4)]
+    fig4e = [lrtt(1, t, c_device_type='softbounds') for t in (1, 10, 100)]
+    supp5a = [core_gamma(g) for g in (0, 1, 2, 5)]
+    supp5b = [ab_gamma(g) for g in (0, 1, 2, 5)]
+
+    configs = {
+        'fig4d': fig4d,
+        'fig4e': fig4e,
+        'fig4': fig4d + fig4e[1:],
+        'supp5a': supp5a,
+        'supp5b': supp5b,
+        'supp5': supp5a + supp5b,
+    }
+    if name not in configs:
+        raise ValueError(f"Unknown paper configuration '{name}' (options: {', '.join(configs)})")
+    return configs[name]
+
+
 def run_multi_param_experiments(param_configs: list,
                                  complexity_level: str = 'medium',
                                  seed: int = 42,
@@ -1792,128 +1879,6 @@ def run_multi_param_experiments(param_configs: list,
         print(f"{label:<30} {data['final_mse']:<12.6f} {data['final_r2']:<10.4f}")
 
     return all_results
-
-
-def plot_loss_surface_with_trajectory(training_history: list,
-                                       target_matrix: torch.Tensor,
-                                       train_dataset: TensorDataset,
-                                       config: ScratchExperimentConfig,
-                                       complexity_level: str,
-                                       seed: int,
-                                       timestamp: str,
-                                       cell1: tuple = (0, 0),
-                                       cell2: tuple = (1, 1),
-                                       grid_resolution: int = 50,
-                                       margin: float = 0.5) -> str:
-    """Plot 2D loss surface with learning trajectory overlaid.
-
-    Args:
-        training_history: List of step-wise training history
-        target_matrix: Target matrix T'
-        train_dataset: Training dataset
-        config: Experiment configuration
-        complexity_level: Complexity level string
-        seed: Random seed
-        timestamp: Timestamp for filename
-        cell1: First C matrix cell to vary (row, col)
-        cell2: Second C matrix cell to vary (row, col)
-        grid_resolution: Number of points along each axis
-        margin: Extra margin around trajectory for grid
-
-    Returns:
-        Path to saved figure
-    """
-    import numpy as np
-    from torch.utils.data import DataLoader
-
-    os.makedirs(config.results_dir, exist_ok=True)
-
-    # Extract C matrix trajectory
-    C_trajectory = [h['C_matrix'] for h in training_history]
-    cell1_values = [C[cell1[0], cell1[1]] for C in C_trajectory]
-    cell2_values = [C[cell2[0], cell2[1]] for C in C_trajectory]
-
-    # Target values
-    target1 = target_matrix[cell1[0], cell1[1]].item()
-    target2 = target_matrix[cell2[0], cell2[1]].item()
-
-    # Grid range
-    all_vals1 = cell1_values + [target1]
-    all_vals2 = cell2_values + [target2]
-    min1, max1 = min(all_vals1), max(all_vals1)
-    min2, max2 = min(all_vals2), max(all_vals2)
-    range1 = max(max1 - min1, 0.1)
-    range2 = max(max2 - min2, 0.1)
-
-    grid_min1, grid_max1 = min1 - margin * range1, max1 + margin * range1
-    grid_min2, grid_max2 = min2 - margin * range2, max2 + margin * range2
-
-    x = np.linspace(grid_min1, grid_max1, grid_resolution)
-    y = np.linspace(grid_min2, grid_max2, grid_resolution)
-    X, Y = np.meshgrid(x, y)
-
-    # Get training data
-    train_loader = DataLoader(train_dataset, batch_size=len(train_dataset), shuffle=False)
-    X_train, Y_train = next(iter(train_loader))
-    X_train, Y_train = X_train.to(DEVICE), Y_train.to(DEVICE)
-
-    # Use final C as base (fix other cells)
-    base_C = torch.tensor(C_trajectory[-1], dtype=torch.float32)
-
-    # Compute loss surface
-    Z = np.zeros_like(X)
-    print(f"Computing loss surface ({grid_resolution}x{grid_resolution})...")
-
-    for i in range(grid_resolution):
-        for j in range(grid_resolution):
-            C_test = base_C.clone()
-            C_test[cell1[0], cell1[1]] = X[i, j]
-            C_test[cell2[0], cell2[1]] = Y[i, j]
-            Y_pred = X_train @ C_test.T.to(DEVICE)
-            Z[i, j] = F.mse_loss(Y_pred, Y_train).item()
-
-    # Create figure
-    fig, ax = plt.subplots(figsize=(10, 8))
-
-    # Contour plot (log scale for better visualization)
-    Z_safe = np.clip(Z, 1e-8, None)
-    levels = np.logspace(np.log10(Z_safe.min()), np.log10(Z_safe.max()), 30)
-    contour = ax.contourf(X, Y, Z_safe, levels=levels, cmap='viridis',
-                          norm=plt.matplotlib.colors.LogNorm())
-    plt.colorbar(contour, ax=ax, label='MSE Loss (log scale)')
-    ax.contour(X, Y, Z_safe, levels=levels, colors='white', alpha=0.3, linewidths=0.5)
-
-    # Learning trajectory
-    ax.plot(cell1_values, cell2_values, 'r-', linewidth=2, alpha=0.9, label='Learning path')
-    ax.scatter(cell1_values[0], cell2_values[0], c='lime', s=150, marker='o',
-               edgecolors='white', linewidths=2, zorder=5, label='Start')
-    ax.scatter(cell1_values[-1], cell2_values[-1], c='red', s=200, marker='*',
-               edgecolors='white', linewidths=2, zorder=5, label='End')
-
-    # Target
-    ax.scatter(target1, target2, c='yellow', s=250, marker='X',
-               edgecolors='black', linewidths=3, zorder=6,
-               label=f'Target ({target1:.2f}, {target2:.2f})')
-
-    # Transfer markers
-    transfers = [i for i, h in enumerate(training_history) if h.get('is_transfer', False)]
-    if transfers and len(transfers) < 50:
-        t_c1 = [cell1_values[i] for i in transfers]
-        t_c2 = [cell2_values[i] for i in transfers]
-        ax.scatter(t_c1, t_c2, c='orange', s=30, marker='o', alpha=0.6, label='Transfer')
-
-    ax.set_xlabel(f'C[{cell1[0]},{cell1[1]}]', fontsize=12)
-    ax.set_ylabel(f'C[{cell2[0]},{cell2[1]}]', fontsize=12)
-    ax.set_title(f'Loss Surface with Learning Trajectory\n(complexity={complexity_level}, seed={seed})', fontsize=14)
-    ax.legend(loc='upper right')
-
-    plt.tight_layout()
-    path = os.path.join(config.results_dir, f"loss_surface_{complexity_level}_seed{seed}_{timestamp}.png")
-    plt.savefig(path, dpi=150, bbox_inches='tight')
-    plt.close(fig)
-
-    print(f"Loss surface saved to: {path}")
-    return path
 
 
 def plot_learning_trajectories_pca(trajectories: dict,
@@ -2154,307 +2119,6 @@ def plot_learning_trajectories_pca(trajectories: dict,
 
     print(f"Loss surface with trajectories saved to: {save_path}")
     return save_path
-
-
-def plot_learning_trajectories_pca_3d(trajectories: dict,
-                                       target_matrix: torch.Tensor,
-                                       config: ScratchExperimentConfig,
-                                       train_dataset: TensorDataset,
-                                       save_path: str = None,
-                                       grid_resolution: int = 50) -> str:
-    """Plot 3D learning trajectories in PCA space.
-
-    Args:
-        trajectories: Dict of {label: training_history} for each experiment
-        target_matrix: Target matrix T' (same for all experiments)
-        config: Experiment configuration
-        train_dataset: Training dataset for computing loss
-        save_path: Path to save figure (time-stamped file in results_dir if None)
-        grid_resolution: Resolution of the loss surface grid
-
-    Returns:
-        Path to saved figure
-    """
-    from mpl_toolkits.mplot3d import Axes3D
-    from sklearn.decomposition import PCA
-
-    os.makedirs(config.results_dir, exist_ok=True)
-
-    # Collect all C matrices from all trajectories
-    all_C_flat = []
-    all_is_transfer = []  # Track transfer points
-    trajectory_indices = {}  # {label: (start_idx, end_idx)}
-
-    idx = 0
-    for label, history in trajectories.items():
-        start_idx = idx
-        for h in history:
-            C = h['C_matrix'].flatten()
-            all_C_flat.append(C)
-            all_is_transfer.append(h.get('is_transfer', False))
-            idx += 1
-        trajectory_indices[label] = (start_idx, idx)
-
-    # Add target to the data
-    target_flat = target_matrix.cpu().numpy().flatten()
-    all_C_flat.append(target_flat)
-    target_idx = idx
-
-    # Stack and fit PCA with 3 components
-    all_C_array = np.array(all_C_flat)
-    all_is_transfer = np.array(all_is_transfer)
-
-    # Range of the recorded C values (tile bounds [-1, 1])
-    c_min, c_max = all_C_array.min(), all_C_array.max()
-    print(f"C_matrix range (3D): [{c_min:.4f}, {c_max:.4f}]")
-    if c_min < -1.0 or c_max > 1.0:
-        print(f"Note: C_matrix values outside the tile bounds [-1, 1] (3D)")
-
-    pca = PCA(n_components=3)
-    all_C_3d = pca.fit_transform(all_C_array)
-
-    # Separate target from trajectories
-    target_3d = all_C_3d[target_idx]
-    all_C_3d = all_C_3d[:target_idx]
-
-    # Compute valid region (zonotope projection of [-1,1]^n hypercube)
-    # Use same algorithm as 2D: find extreme points in many directions on the sphere
-    from scipy.spatial import ConvexHull, Delaunay
-    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
-
-    n_dims = pca.components_.shape[1]  # output_dim * input_dim
-
-    # Generators: projection of each axis onto 3D PCA space
-    generators = pca.components_.T  # Shape: (n_dims, 3)
-
-    # Center of the zonotope in PCA space (projection of origin)
-    hypercube_center = np.zeros((1, n_dims))
-    center = pca.transform(hypercube_center)[0]
-
-    # Sample directions on unit sphere using Fibonacci lattice for uniform distribution
-    n_directions = 1000
-    indices = np.arange(n_directions, dtype=float)
-    phi = np.pi * (3.0 - np.sqrt(5.0))  # golden angle
-    y = 1 - (indices / (n_directions - 1)) * 2  # y goes from 1 to -1
-    radius = np.sqrt(1 - y * y)
-    theta = phi * indices
-    directions = np.column_stack([radius * np.cos(theta), radius * np.sin(theta), y])
-
-    # For each direction, compute extreme point of zonotope
-    vertices = []
-    for direction in directions:
-        # lambda_i = sign(g_i . direction)
-        signs = np.sign(generators @ direction)
-        signs[signs == 0] = 1
-        # Extreme point: center + sum_i lambda_i * g_i
-        extreme_point = center + (signs[:, np.newaxis] * generators).sum(axis=0)
-        vertices.append(extreme_point)
-
-    corners_3d = np.array(vertices)
-
-    # Compute convex hull for valid region check
-    hull = ConvexHull(corners_3d)
-    delaunay = Delaunay(corners_3d[hull.vertices])
-
-    # Get training data
-    X_train = train_dataset.tensors[0].to(DEVICE)
-    Y_train = train_dataset.tensors[1].to(DEVICE)
-
-    # Compute 3D loss grid inside valid region
-    # Use bounds from the convex hull
-    pc1_min, pc1_max = corners_3d[:, 0].min(), corners_3d[:, 0].max()
-    pc2_min, pc2_max = corners_3d[:, 1].min(), corners_3d[:, 1].max()
-    pc3_min, pc3_max = corners_3d[:, 2].min(), corners_3d[:, 2].max()
-
-    # Create 3D grid (lower resolution for 3D)
-    res_3d = min(grid_resolution, 25)
-    x = np.linspace(pc1_min, pc1_max, res_3d)
-    y = np.linspace(pc2_min, pc2_max, res_3d)
-    z = np.linspace(pc3_min, pc3_max, res_3d)
-
-    # Collect points inside valid region and compute their loss
-    points_inside = []
-    loss_values = []
-
-    print(f"Computing 3D loss values ({res_3d}^3 grid)...")
-    for xi in x:
-        for yi in y:
-            for zi in z:
-                point = np.array([xi, yi, zi])
-                # Check if point is inside convex hull
-                if delaunay.find_simplex(point) >= 0:
-                    # Compute loss at this point
-                    pc_point = point.reshape(1, -1)
-                    C_flat = pca.inverse_transform(pc_point)
-                    C_matrix = torch.tensor(C_flat.reshape(config.output_dim, config.input_dim),
-                                            dtype=torch.float32)
-                    Y_pred = X_train @ C_matrix.T.to(DEVICE)
-                    loss = F.mse_loss(Y_pred, Y_train).item()
-                    points_inside.append(point)
-                    loss_values.append(loss)
-
-    points_inside = np.array(points_inside)
-    loss_values = np.array(loss_values)
-
-    # Create figure (publication-quality settings)
-    fig = plt.figure(figsize=(12, 9))
-    plt.rcParams.update({'font.size': 11, 'axes.labelsize': 12, 'axes.titlesize': 13})
-    ax = fig.add_subplot(111, projection='3d')
-
-    # Plot loss as scatter with color (inside valid region only)
-    if len(points_inside) > 0:
-        # Use log scale for loss colors
-        loss_log = np.log10(np.clip(loss_values, 1e-8, None))
-        scatter = ax.scatter(points_inside[:, 0], points_inside[:, 1], points_inside[:, 2],
-                            c=loss_log, cmap='viridis', alpha=0.3, s=15,
-                            vmin=loss_log.min(), vmax=loss_log.max())
-        cbar = plt.colorbar(scatter, ax=ax, shrink=0.5, aspect=10, pad=0.1)
-        cbar.set_label('log10(MSE)', fontsize=11)
-        # Format colorbar ticks with fewer decimals
-        from matplotlib.ticker import FormatStrFormatter
-        cbar.ax.yaxis.set_major_formatter(FormatStrFormatter('%.1f'))
-
-    # Generate distinct colors for each trajectory using colormap
-    n_trajectories = len(trajectory_indices)
-    cmap = plt.cm.get_cmap('tab20', n_trajectories)
-    colors = [cmap(i) for i in range(n_trajectories)]
-
-    for i, (label, (start, end)) in enumerate(trajectory_indices.items()):
-        color = colors[i]
-        traj_3d = all_C_3d[start:end]
-        traj_transfers = all_is_transfer[start:end]
-
-        # Plot trajectory line (thinner)
-        ax.plot(traj_3d[:, 0], traj_3d[:, 1], traj_3d[:, 2],
-                '-', color=color, linewidth=0.6, alpha=0.7, label=label)
-
-        # Mark transfer points with dots (on top of line)
-        transfer_mask = traj_transfers.astype(bool)
-        if transfer_mask.any():
-            ax.scatter(traj_3d[transfer_mask, 0], traj_3d[transfer_mask, 1], traj_3d[transfer_mask, 2],
-                      color=color, s=10, marker='o', edgecolors='white', linewidths=0.15, alpha=1.0, zorder=7)
-
-        # Mark start point (circle)
-        ax.scatter(traj_3d[0, 0], traj_3d[0, 1], traj_3d[0, 2],
-                   color=color, s=30, marker='o', edgecolors='black', linewidths=0.4)
-        # Mark end point (star)
-        ax.scatter(traj_3d[-1, 0], traj_3d[-1, 1], traj_3d[-1, 2],
-                   color=color, s=60, marker='*', edgecolors='black', linewidths=0.4)
-
-    # Plot target (smaller marker)
-    ax.scatter(target_3d[0], target_3d[1], target_3d[2],
-               c='yellow', s=70, marker='X', edgecolors='black', linewidths=1.5, label='Target')
-
-    ax.set_xlabel(f'PC1 ({pca.explained_variance_ratio_[0]*100:.1f}%)', fontsize=12)
-    ax.set_ylabel(f'PC2 ({pca.explained_variance_ratio_[1]*100:.1f}%)', fontsize=12)
-    ax.set_zlabel(f'PC3 ({pca.explained_variance_ratio_[2]*100:.1f}%)', fontsize=12)
-    ax.set_title('Learning Trajectories in PCA Space', fontsize=13, fontweight='bold')
-    leg = ax.legend(loc='upper left', fontsize=8, framealpha=0.9)
-    # Make legend lines thicker
-    for line in leg.get_lines():
-        line.set_linewidth(3.0)
-
-    plt.tight_layout()
-
-    if save_path is None:
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        save_path = os.path.join(config.results_dir, f"loss_surface_pca_3d_{timestamp}.svg")
-
-    plt.savefig(save_path, bbox_inches='tight')
-    plt.close(fig)
-
-    print(f"3D Loss surface with trajectories saved to: {save_path}")
-    return save_path
-
-
-def run_trajectory_comparison(param_configs: list,
-                               complexity_level: str = 'medium',
-                               seed: int = 42,
-                               grid_resolution: int = 80) -> str:
-    """Run multiple experiments with different parameters and compare trajectories.
-
-    Creates a single figure with loss surface in PCA space and all learning
-    trajectories overlaid.
-
-    Args:
-        param_configs: List of dicts with parameter overrides and 'label' key
-                      e.g., [{'label': 't=1', 'lrtt_transfer_every': 1},
-                             {'label': 't=10', 'lrtt_transfer_every': 10}]
-        complexity_level: Complexity level for target matrix
-        seed: Random seed
-        grid_resolution: Resolution for loss surface grid
-
-    Returns:
-        Path to saved figure
-    """
-    from torch.utils.data import DataLoader
-
-    trajectories = {}
-    base_config = ScratchExperimentConfig()
-
-    # Generate target matrix and dataset (same for all experiments)
-    target_matrix = generate_target_matrix(complexity_level, base_config, seed)
-    train_dataset = generate_target_dataset(complexity_level, base_config, train=True, seed=seed)
-
-    for param_config in param_configs:
-        label = param_config.pop('label', str(param_config))
-
-        # Create config with overrides
-        config = ScratchExperimentConfig()
-        for key, value in param_config.items():
-            if hasattr(config, key):
-                setattr(config, key, value)
-
-        # Disable verbose output
-        config.log_ab_scaling = False
-
-        # Generate dataset for this config
-        train_ds = generate_target_dataset(complexity_level, config, train=True, seed=seed)
-        val_ds = generate_target_dataset(complexity_level, config, train=False, seed=seed)
-
-        train_loader = DataLoader(train_ds, batch_size=config.lrtt_batch_size, shuffle=True)
-        val_loader = DataLoader(val_ds, batch_size=config.lrtt_batch_size, shuffle=False) if val_ds else None
-
-        print(f"\n{'='*60}")
-        print(f"Running experiment: {label}")
-        print(f"{'='*60}")
-
-        # Reset random state before each experiment to ensure consistent initialization
-        torch.manual_seed(seed)
-        np.random.seed(seed)
-        if torch.cuda.is_available():
-            torch.cuda.manual_seed(seed)
-            torch.cuda.manual_seed_all(seed)
-
-        # Train
-        model, training_history, epoch_history, _, _, _ = train_lrtt_scratch(
-            config, train_loader, val_loader, seed=seed, use_wandb=False
-        )
-
-        trajectories[label] = training_history
-
-        # Restore label for next iteration
-        param_config['label'] = label
-
-    # Plot 2D figure with loss surface + all trajectories
-    save_path_2d = plot_learning_trajectories_pca(
-        trajectories=trajectories,
-        target_matrix=target_matrix,
-        config=base_config,
-        train_dataset=train_dataset,
-        grid_resolution=grid_resolution
-    )
-
-    # Plot 3D figure with trajectories
-    save_path_3d = plot_learning_trajectories_pca_3d(
-        trajectories=trajectories,
-        target_matrix=target_matrix,
-        config=base_config,
-        train_dataset=train_dataset,
-        grid_resolution=min(grid_resolution, 50)  # Lower resolution for 3D (faster)
-    )
-
-    return save_path_2d, save_path_3d
 
 
 def save_experiment_details_to_excel(config: ScratchExperimentConfig,
@@ -3046,9 +2710,11 @@ if __name__ == "__main__":
                         help='Override lrtt_epochs (maximum number of training epochs)')
     parser.add_argument('--results-dir', type=str, default=None,
                         help='Output directory (default: results/lrtt_scratch)')
-    parser.add_argument('--asymmetry-sweeps', action='store_true',
-                        help='Run the asymmetry sweeps of the core tile and of the A/B tiles')
+    parser.add_argument('--paper', type=str, default=None,
+                        choices=['fig4', 'fig4d', 'fig4e', 'supp5', 'supp5a', 'supp5b'],
+                        help='Run the configurations of one paper figure (see paper_param_configs)')
     args = parser.parse_args()
+    print(f"Using device: {DEVICE}")
 
     if args.epochs is not None:
         ScratchExperimentConfig.lrtt_epochs = args.epochs
@@ -3057,73 +2723,9 @@ if __name__ == "__main__":
 
     config = ScratchExperimentConfig()
 
-    if args.asymmetry_sweeps:
-        # ============================================================
-        # Asymmetry (gamma) sweeps of the core tile and of the A/B tiles.
-        # Common setting: rank 4, transfer every 100 updates, lora_alpha 0.43,
-        # lrtt_lr 0.00879, non-ideal I/O, stochastic pulses, one-hot transfer,
-        # 6T1C A/B tiles, linear-step core, no retention decay
-        # ============================================================
-        _hw = {
-            'lrtt_transfer_every': 100,
-            'lrtt_rank': 4,
-            'lora_alpha': 0.43,
-            'lrtt_lr': 0.00879,
-            'is_perfect': False,
-            'pulse_type': PulseType.STOCHASTIC_COMPRESSED,
-            'transfer_method': 'onehot',
-            'USE_6T1C_AB': True,
-            'c_device_type': 'linearstep',
-            'include_retention': True,
-            'lifetime': 0, 'b_lifetime': 0,
-        }
-
-        # Default gamma (from 6T1C fitting)
-        _g0 = {'ab_gamma_up': -0.1678, 'ab_gamma_down': 0.1410,
-                'c_gamma_up': -0.1678, 'c_gamma_down': 0.1410}
-
-        # ============================================================
-        # Core-tile asymmetry (gamma) sweep, A/B gamma at the 6T1C fit
-        # gamma sign: negative=potentiation slope, positive=depression slope
-        # ============================================================
-        c_gamma_configs = [
-            {'label': 'C gamma=default', **_g0, **_hw},
-            {'label': 'C gamma=1.0', 'ab_gamma_up': -0.1678, 'ab_gamma_down': 0.1410,
-             'c_gamma_up': -1.0, 'c_gamma_down': 1.0, **_hw},
-            {'label': 'C gamma=2.0', 'ab_gamma_up': -0.1678, 'ab_gamma_down': 0.1410,
-             'c_gamma_up': -2.0, 'c_gamma_down': 2.0, **_hw},
-            {'label': 'C gamma=5.0', 'ab_gamma_up': -0.1678, 'ab_gamma_down': 0.1410,
-             'c_gamma_up': -5.0, 'c_gamma_down': 5.0, **_hw},
-        ]
-
-        print("\n" + "#"*60)
-        print("# Core-tile asymmetry (gamma) sweep")
-        print("#"*60)
+    if args.paper is not None:
         run_multi_param_experiments(
-            param_configs=c_gamma_configs,
-            complexity_level='medium',
-            seed=config.primary_seed,
-            use_wandb=not args.no_wandb
-        )
-
-        # ============================================================
-        # A/B-tile asymmetry (gamma) sweep, core gamma at the 6T1C fit
-        # ============================================================
-        ab_gamma_configs = [
-            {'label': 'AB gamma=default', **_g0, **_hw},
-            {'label': 'AB gamma=1.0', 'c_gamma_up': -0.1678, 'c_gamma_down': 0.1410,
-             'ab_gamma_up': -1.0, 'ab_gamma_down': 1.0, **_hw},
-            {'label': 'AB gamma=2.0', 'c_gamma_up': -0.1678, 'c_gamma_down': 0.1410,
-             'ab_gamma_up': -2.0, 'ab_gamma_down': 2.0, **_hw},
-            {'label': 'AB gamma=5.0', 'c_gamma_up': -0.1678, 'c_gamma_down': 0.1410,
-             'ab_gamma_up': -5.0, 'ab_gamma_down': 5.0, **_hw},
-        ]
-
-        print("\n" + "#"*60)
-        print("# A/B-tile asymmetry (gamma) sweep")
-        print("#"*60)
-        run_multi_param_experiments(
-            param_configs=ab_gamma_configs,
+            param_configs=paper_param_configs(args.paper),
             complexity_level='medium',
             seed=config.primary_seed,
             use_wandb=not args.no_wandb
